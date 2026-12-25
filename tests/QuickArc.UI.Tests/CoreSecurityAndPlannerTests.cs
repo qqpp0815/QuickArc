@@ -106,4 +106,49 @@ public sealed class CoreSecurityAndPlannerTests
             if (File.Exists(tmp)) File.Delete(tmp);
         }
     }
+
+    [Fact]
+    public void RuntimeBootstrapper_ExtractsGzipPayloadsIntoHashedDirIdempotently()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"qa_rt_{Guid.NewGuid():N}");
+        try
+        {
+            byte[] GzipBytes(string text)
+            {
+                using var ms = new MemoryStream();
+                using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+                {
+                    byte[] raw = Encoding.UTF8.GetBytes(text);
+                    gz.Write(raw, 0, raw.Length);
+                }
+                return ms.ToArray();
+            }
+
+            var streams1 = new Dictionary<string, Stream>
+            {
+                ["ArchiveHelper.exe"] = new MemoryStream(GzipBytes("helper-bin")),
+                ["7z.dll"] = new MemoryStream(GzipBytes("sevenzip-bin")),
+                ["QuickArcShellExt.dll"] = new MemoryStream(GzipBytes("shellext-bin")),
+            };
+            var p1 = RuntimeBootstrapper.ExtractFromStreams(streams1, tmp);
+            Assert.True(p1.IsEmbeddedMode);
+            Assert.Equal("helper-bin", File.ReadAllText(p1.ArchiveHelperExe));
+            Assert.Equal("sevenzip-bin", File.ReadAllText(p1.SevenZipDll));
+            Assert.Equal("shellext-bin", File.ReadAllText(p1.ShellExtDll));
+
+            // Second call with identical payloads must reuse exact same hashed directory
+            var streams2 = new Dictionary<string, Stream>
+            {
+                ["ArchiveHelper.exe"] = new MemoryStream(GzipBytes("helper-bin")),
+                ["7z.dll"] = new MemoryStream(GzipBytes("sevenzip-bin")),
+                ["QuickArcShellExt.dll"] = new MemoryStream(GzipBytes("shellext-bin")),
+            };
+            var p2 = RuntimeBootstrapper.ExtractFromStreams(streams2, tmp);
+            Assert.Equal(p1.RuntimeDir, p2.RuntimeDir);
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

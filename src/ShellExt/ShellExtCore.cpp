@@ -158,6 +158,34 @@ std::wstring ShellExtCore::BuildLaunchCommandLine(
     return L"\"" + uiExePath + L"\" --action " + Utf8ToWide(action) + L" --targets-file \"" + targetsListFile + L"\"";
 }
 
+std::wstring ShellExtCore::ResolveUiExePath(const std::wstring& dllDirectory) {
+    // 1. Prefer registered single-file QuickArc.exe path in HKCU
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD bytes = sizeof(buf);
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\QuickArc",
+            L"ExePath",
+            RRF_RT_REG_SZ,
+            nullptr,
+            buf,
+            &bytes) == ERROR_SUCCESS) {
+        std::wstring regPath(buf);
+        if (!regPath.empty() && fs::exists(regPath)) {
+            return regPath;
+        }
+    }
+
+    // 2. Fallback beside the DLL (single-file or unpacked dev layout)
+    fs::path single = fs::path(dllDirectory) / L"QuickArc.exe";
+    if (fs::exists(single)) return single.wstring();
+
+    fs::path legacy = fs::path(dllDirectory) / L"QuickArc.UI.exe";
+    if (fs::exists(legacy)) return legacy.wstring();
+
+    return single.wstring();
+}
+
 bool ShellExtCore::LaunchAction(
     const std::wstring& dllDirectory,
     const std::string& action,
@@ -166,21 +194,23 @@ bool ShellExtCore::LaunchAction(
     std::wstring listFile;
     if (!WriteTargetsListFile(paths, listFile)) return false;
 
-    fs::path uiExe = fs::path(dllDirectory) / L"QuickArc.UI.exe";
-    std::wstring cmdLine = BuildLaunchCommandLine(uiExe.wstring(), action, listFile);
+    std::wstring uiExePath = ResolveUiExePath(dllDirectory);
+    fs::path uiExe(uiExePath);
+    std::wstring workDir = uiExe.parent_path().empty() ? dllDirectory : uiExe.parent_path().wstring();
+    std::wstring cmdLine = BuildLaunchCommandLine(uiExePath, action, listFile);
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(
-        uiExe.c_str(),
+        uiExePath.c_str(),
         cmdLine.data(),
         nullptr,
         nullptr,
         FALSE,
         0,
         nullptr,
-        dllDirectory.c_str(),
+        workDir.c_str(),
         &si,
         &pi);
     if (!ok) {

@@ -19,3 +19,4 @@ third_party/**/*.zip
 TestResults/
 *.lst
 vault.dat
+src/QuickArc.UI/EmbeddedPayloads/

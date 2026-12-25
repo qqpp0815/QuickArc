@@ -8,10 +8,12 @@ public partial class App : Application
 {
     public static AppSettings Settings { get; private set; } = new();
     public static PasswordVault Vault { get; private set; } = new();
+    public static RuntimePaths Runtime { get; private set; } = new("", "", "", "", false);
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        Runtime = RuntimeBootstrapper.EnsureReady();
         Settings = AppSettings.Load();
         Vault = new PasswordVault();
 

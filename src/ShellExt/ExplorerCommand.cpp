@@ -61,7 +61,7 @@ public:
         return SHStrDupW(item_.label.c_str(), ppszName);
     }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*, LPWSTR* ppszIcon) override {
-        std::wstring exe = GetModuleDirectory() + L"\\QuickArc.UI.exe,0";
+        std::wstring exe = ShellExtCore::ResolveUiExePath(GetModuleDirectory()) + L",0";
         return SHStrDupW(exe.c_str(), ppszIcon);
     }
     HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*, LPWSTR* ppszInfotip) override {
@@ -192,7 +192,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*, LPWSTR* ppszIcon) override {
-        std::wstring exe = GetModuleDirectory() + L"\\QuickArc.UI.exe,0";
+        std::wstring exe = ShellExtCore::ResolveUiExePath(GetModuleDirectory()) + L",0";
         return SHStrDupW(exe.c_str(), ppszIcon);
     }
 

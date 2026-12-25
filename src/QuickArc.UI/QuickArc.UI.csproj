@@ -6,10 +6,22 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <PlatformTarget>x64</PlatformTarget>
-    <AssemblyName>QuickArc.UI</AssemblyName>
+    <AssemblyName>QuickArc</AssemblyName>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\QuickArc.Core\QuickArc.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('EmbeddedPayloads\ArchiveHelper.exe.gz')">
+    <EmbeddedResource Include="EmbeddedPayloads\ArchiveHelper.exe.gz">
+      <LogicalName>QuickArc.Embedded.ArchiveHelper.exe.gz</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="EmbeddedPayloads\7z.dll.gz">
+      <LogicalName>QuickArc.Embedded.7z.dll.gz</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="EmbeddedPayloads\QuickArcShellExt.dll.gz">
+      <LogicalName>QuickArc.Embedded.QuickArcShellExt.dll.gz</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 </Project>

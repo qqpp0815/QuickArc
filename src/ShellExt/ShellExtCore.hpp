@@ -27,7 +27,10 @@ public:
         const std::string& action,
         const std::wstring& targetsListFile);
 
-    // Launches QuickArc.UI.exe directly without cmd.exe.
+    // Resolves QuickArc UI executable (HKCU\Software\QuickArc\ExePath -> QuickArc.exe -> QuickArc.UI.exe).
+    static std::wstring ResolveUiExePath(const std::wstring& dllDirectory);
+
+    // Launches QuickArc.exe directly without cmd.exe.
     static bool LaunchAction(
         const std::wstring& dllDirectory,
         const std::string& action,

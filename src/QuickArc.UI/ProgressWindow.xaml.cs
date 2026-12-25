@@ -24,7 +24,7 @@ public partial class ProgressWindow : Window
 
     public async Task RunExtractBatchAsync(IReadOnlyList<string> archivePaths, string mode)
     {
-        await using var client = new ArchiveHelperClient();
+        await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
         var progress = new Progress<ArchiveProgressEvent>(p =>
         {
             ProgressBar.Value = p.Percent;
@@ -82,7 +82,7 @@ public partial class ProgressWindow : Window
 
     public async Task RunCreateAsync(string format, string outputPath, IReadOnlyList<string> inputPaths, string level, string? password, bool encryptHeaders)
     {
-        await using var client = new ArchiveHelperClient();
+        await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
         var progress = new Progress<ArchiveProgressEvent>(p =>
         {
             ProgressBar.Value = p.Percent;

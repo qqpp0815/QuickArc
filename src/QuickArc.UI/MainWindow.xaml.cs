@@ -10,7 +10,7 @@ namespace QuickArc.UI;
 
 public partial class MainWindow : Window
 {
-    private readonly ArchiveHelperClient _client = new();
+    private readonly ArchiveHelperClient _client = new(App.Runtime.ArchiveHelperExe);
     private string? _archivePath;
     private ProbeData? _probe;
     private List<ArchiveEntryItem> _allEntries = new();
@@ -292,7 +292,7 @@ public partial class MainWindow : Window
         if (dlg.ShowDialog() != true) return;
         var prog = new ProgressWindow();
         prog.Show();
-        await using var client = new ArchiveHelperClient();
+        await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
         var res = await client.ExtractAsync(_archivePath, dlg.FolderName, "smart", null, "overwrite", BuildPasswordList(), true, false);
         prog.Close();
         if (!res.Ok) MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "解压失败", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -324,6 +324,44 @@ public partial class MainWindow : Window
     }
 
     private void Vault_Click(object sender, RoutedEventArgs e) => new PasswordVaultDialog { Owner = this }.ShowDialog();
+
+    private void ShellMenu_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (ShellMenuRegistrar.IsClassicRegistered())
+            {
+                var r = MessageBox.Show(
+                    "当前已启用 QuickArc 经典右键菜单（HKCU 免管理员）。\n\n是否卸载右键菜单？",
+                    "右键菜单集成",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (r == MessageBoxResult.Yes)
+                {
+                    ShellMenuRegistrar.UnregisterClassic();
+                    StatusText.Text = "已卸载 QuickArc 右键菜单";
+                }
+            }
+            else
+            {
+                string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "QuickArc.exe");
+                var r = MessageBox.Show(
+                    $"将为当前用户注册 QuickArc 右键菜单（无需管理员权限，立即生效）。\n\n程序：{exePath}\n组件：{App.Runtime.ShellExtDll}\n\n是否立即启用？",
+                    "右键菜单集成",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (r == MessageBoxResult.Yes)
+                {
+                    ShellMenuRegistrar.RegisterClassic(App.Runtime.ShellExtDll, exePath);
+                    StatusText.Text = "已启用 QuickArc 右键菜单（Win10 直接可用，Win11 在「显示更多选项」中）";
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "右键菜单设置失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
 
     private async void Window_Drop(object sender, DragEventArgs e)
     {

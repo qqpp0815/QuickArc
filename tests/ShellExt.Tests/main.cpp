@@ -45,8 +45,23 @@ int main() {
         CHECK(content.find("a.zip") != std::string::npos && content.find("b.txt") != std::string::npos, "UTF-8 paths persisted");
     }
 
-    auto cmd = ShellExtCore::BuildLaunchCommandLine(L"C:\\QuickArc\\QuickArc.UI.exe", "smart-extract", lstPath);
+    auto cmd = ShellExtCore::BuildLaunchCommandLine(L"C:\\QuickArc\\QuickArc.exe", "smart-extract", lstPath);
     CHECK(cmd.find(L"--action smart-extract --targets-file") != std::wstring::npos, "Command line matches contract");
+
+    auto resolvedFallback = ShellExtCore::ResolveUiExePath(L"C:\\NonExistentQuickArcDir");
+    CHECK(!resolvedFallback.empty(), "ResolveUiExePath returns non-empty path");
+
+    // Verify local QuickArc.exe fallback resolution in temp dir
+    fs::path tmpDir = fs::temp_directory_path() / "quickarc_shellext_resolve";
+    std::error_code rec;
+    fs::remove_all(tmpDir, rec);
+    fs::create_directories(tmpDir, rec);
+    {
+        std::ofstream(tmpDir / "QuickArc.exe") << "stub";
+    }
+    auto resolvedLocal = ShellExtCore::ResolveUiExePath(tmpDir.wstring());
+    CHECK(resolvedLocal.find(L"QuickArc.exe") != std::wstring::npos, "ResolveUiExePath resolves QuickArc.exe");
+    fs::remove_all(tmpDir, rec);
 
     std::error_code ec;
     fs::remove(lstPath, ec);

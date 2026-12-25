@@ -14,6 +14,7 @@
         <Button Style="{StaticResource ToolbarBtn}" Content="✓ 测试" Click="Test_Click"/>
         <Button Style="{StaticResource ToolbarBtn}" Content="👁 打开包" Click="OpenArchive_Click"/>
         <Button Style="{StaticResource ToolbarBtn}" Content="🔑 密码本" Click="Vault_Click"/>
+        <Button x:Name="ShellMenuBtn" Style="{StaticResource ToolbarBtn}" Content="📌 右键菜单" Click="ShellMenu_Click"/>
         <Border x:Name="ReadOnlyBadge" Visibility="Collapsed" Background="#FFF8C5" BorderBrush="#D4A72C"
                 BorderThickness="1" CornerRadius="4" Padding="8,4" Margin="8,0,0,0" VerticalAlignment="Center">
           <TextBlock x:Name="ReadOnlyText" Text="只读" Foreground="#6E4F00" FontWeight="SemiBold" FontSize="12"/>

@@ -1,0 +1,21 @@
+# Build outputs
+build/
+bin/
+obj/
+dist/
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.log
+
+# Downloaded installers / archives
+third_party/**/*.exe
+third_party/**/*.7z
+third_party/**/*.zip
+
+# Local runtime / test scratch
+TestResults/
+*.lst
+vault.dat

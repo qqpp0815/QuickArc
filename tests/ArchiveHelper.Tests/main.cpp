@@ -1,0 +1,320 @@
+#include "MotwUtil.hpp"
+#include "NamedPipeServer.hpp"
+#include "PathSanitizer.hpp"
+#include "SecureBuffer.hpp"
+#include "SevenZipEngine.hpp"
+
+#include <aclapi.h>
+#include <sddl.h>
+#include <objbase.h>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace quickarc;
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+#define CHECK(expr, msg) do { \
+    if (expr) { g_passed++; } \
+    else { g_failed++; std::cerr << "[FAIL] " << msg << " (" << __LINE__ << ")\n"; } \
+} while (0)
+
+// Minimal raw ZIP builder so tests can craft real Zip Slip & POSIX symlink archives deterministically.
+static uint32_t Crc32(const std::string& data) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (unsigned char b : data) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i) {
+            crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+template <typename T>
+static void AppendLE(std::string& out, T v) {
+    for (size_t i = 0; i < sizeof(T); ++i) {
+        out.push_back(static_cast<char>((v >> (i * 8)) & 0xFF));
+    }
+}
+
+struct ZipTestEntry {
+    std::string name;
+    std::string content;
+    uint32_t externalAttr = 0;
+    uint8_t versionMadeByHigh = 3; // 3 = UNIX
+};
+
+static bool WriteRawZip(const fs::path& outPath, const std::vector<ZipTestEntry>& entries) {
+    std::string buf;
+    std::string cd;
+    for (const auto& e : entries) {
+        uint32_t offset = static_cast<uint32_t>(buf.size());
+        uint32_t crc = Crc32(e.content);
+        uint32_t sz = static_cast<uint32_t>(e.content.size());
+        uint16_t nameLen = static_cast<uint16_t>(e.name.size());
+
+        // Local file header
+        AppendLE<uint32_t>(buf, 0x04034B50u);
+        AppendLE<uint16_t>(buf, 20);
+        AppendLE<uint16_t>(buf, 0);
+        AppendLE<uint16_t>(buf, 0); // store
+        AppendLE<uint16_t>(buf, 0);
+        AppendLE<uint16_t>(buf, 0);
+        AppendLE<uint32_t>(buf, crc);
+        AppendLE<uint32_t>(buf, sz);
+        AppendLE<uint32_t>(buf, sz);
+        AppendLE<uint16_t>(buf, nameLen);
+        AppendLE<uint16_t>(buf, 0);
+        buf += e.name;
+        buf += e.content;
+
+        // Central directory header
+        AppendLE<uint32_t>(cd, 0x02014B50u);
+        AppendLE<uint16_t>(cd, static_cast<uint16_t>((e.versionMadeByHigh << 8) | 20));
+        AppendLE<uint16_t>(cd, 20);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint32_t>(cd, crc);
+        AppendLE<uint32_t>(cd, sz);
+        AppendLE<uint32_t>(cd, sz);
+        AppendLE<uint16_t>(cd, nameLen);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint16_t>(cd, 0);
+        AppendLE<uint32_t>(cd, e.externalAttr);
+        AppendLE<uint32_t>(cd, offset);
+        cd += e.name;
+    }
+
+    uint32_t cdOffset = static_cast<uint32_t>(buf.size());
+    uint32_t cdSize = static_cast<uint32_t>(cd.size());
+    buf += cd;
+
+    // EOCD
+    AppendLE<uint32_t>(buf, 0x06054B50u);
+    AppendLE<uint16_t>(buf, 0);
+    AppendLE<uint16_t>(buf, 0);
+    AppendLE<uint16_t>(buf, static_cast<uint16_t>(entries.size()));
+    AppendLE<uint16_t>(buf, static_cast<uint16_t>(entries.size()));
+    AppendLE<uint32_t>(buf, cdSize);
+    AppendLE<uint32_t>(buf, cdOffset);
+    AppendLE<uint16_t>(buf, 0);
+
+    std::ofstream f(outPath, std::ios::binary);
+    if (!f) return false;
+    f.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    return f.good();
+}
+
+static void TestPathSanitizer() {
+    std::wstring dest = L"C:\\Temp\\QuickArcDest";
+
+    const std::vector<std::pair<std::wstring, const char*>> badPaths = {
+        { L"", "empty" },
+        { L"../escape.txt", "dotdot slash" },
+        { L"a/../../b.txt", "nested dotdot" },
+        { L"..\\escape.txt", "dotdot backslash" },
+        { L"C:\\evil.txt", "drive letter" },
+        { L"\\\\server\\share\\evil.txt", "unc" },
+        { L"/etc/passwd", "leading slash" },
+        { L"\\\\?\\C:\\evil.txt", "device prefix" },
+        { L"\\\\.\\pipe\\foo", "device dot prefix" },
+        { L"a.txt:stream", "ads colon" },
+        { L"evil.exe.", "trailing dot" },
+        { L"dir /a.txt", "segment trailing space" },
+        { L"CON", "reserved CON" },
+        { L"CON.txt", "reserved CON.txt" },
+        { L"sub/NUL.log", "reserved nested NUL.log" },
+        { L"COM1", "reserved COM1" },
+        { L"LPT9.dat", "reserved LPT9.dat" },
+        { L"bad\x01name.txt", "control char" },
+    };
+
+    for (const auto& [p, label] : badPaths) {
+        auto r = PathSanitizer::ResolveInsideDestination(dest, p);
+        CHECK(!r.ok(), std::string("Must reject ") + label);
+        CHECK(r.code == "ERR_PATH_TRAVERSAL", std::string("Code ERR_PATH_TRAVERSAL for ") + label);
+    }
+
+    auto ok1 = PathSanitizer::ResolveInsideDestination(dest, L"folder/中文文件.txt");
+    CHECK(ok1.ok(), "Chinese nested path allowed");
+    CHECK(ok1.resolvedFullPath == L"C:\\Temp\\QuickArcDest\\folder\\中文文件.txt", "Resolved inside dest");
+
+    auto collisions = PathSanitizer::DetectCaseCollisions({ L"dir/a.txt", L"dir/A.txt", L"dir/b.txt" });
+    CHECK(collisions.size() == 1 && collisions[0].names.size() == 2, "Case collision detected");
+}
+
+static void TestSecureBufferAndPipeDacl() {
+    SecureStringBuffer buf;
+    buf.assign(L"TopSecret!123");
+    CHECK(!buf.empty() && buf.size() == 13, "SecureStringBuffer stores data");
+    buf.clear();
+    CHECK(buf.empty() && buf.raw_ptr_for_test() == nullptr, "SecureStringBuffer clears completely");
+
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    std::wstring userSid;
+    CHECK(NamedPipeServer::BuildCurrentUserDacl(&sd, userSid), "BuildCurrentUserDacl succeeds");
+    CHECK(!userSid.empty(), "User SID non-empty");
+
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    PACL dacl = nullptr;
+    CHECK(GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl != nullptr, "DACL present");
+
+    ACL_SIZE_INFORMATION info{};
+    CHECK(GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation), "GetAclInformation");
+    CHECK(info.AceCount == 1, "Exactly 1 ACE (current user only)");
+    LocalFree(sd);
+}
+
+static void TestEngineEndToEnd() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SevenZipEngine engine;
+    CHECK(engine.IsLoaded(), "7z.dll loaded successfully");
+    CHECK(!engine.Formats().empty(), "7z.dll formats enumerated");
+
+    fs::path tmp = fs::temp_directory_path() / "quickarc_cpp_tests";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp / "src_single_dir" / "rootdir", ec);
+    fs::create_directories(tmp / "src_multi", ec);
+
+    {
+        std::ofstream(tmp / "src_single_dir" / "rootdir" / "hello.txt") << "hello-smart-dir";
+        std::ofstream(tmp / "single.txt") << "hello-single-file";
+        std::ofstream(tmp / "src_multi" / "a.txt") << "file-a";
+        std::ofstream(tmp / "src_multi" / "b.txt") << "file-b";
+    }
+
+    std::atomic_bool cancel{false};
+
+    // 1. Create RAR must fail with ERR_FORMAT_READONLY (D1=A compliance)
+    CreateRequest rarReq;
+    rarReq.format = "rar";
+    rarReq.outputPath = (tmp / "forbidden.rar").wstring();
+    rarReq.inputPaths = { (tmp / "single.txt").wstring() };
+    auto rarRes = engine.Create(rarReq, nullptr, cancel);
+    CHECK(!rarRes.ok && rarRes.code == "ERR_FORMAT_READONLY", "RAR creation forbidden");
+
+    // 2. Smart layout: single_root_dir
+    CreateRequest z1;
+    z1.format = "zip";
+    z1.outputPath = (tmp / "one_dir.zip").wstring();
+    z1.inputPaths = { (tmp / "src_single_dir" / "rootdir").wstring() };
+    auto r1 = engine.Create(z1, nullptr, cancel);
+    CHECK(r1.ok, "Create one_dir.zip");
+    auto p1 = engine.Probe(z1.outputPath);
+    CHECK(p1.ok && p1.smartLayout == "single_root_dir", "Probe single_root_dir");
+
+    // 3. Smart layout: single_root_file
+    CreateRequest z2;
+    z2.format = "zip";
+    z2.outputPath = (tmp / "one_file.zip").wstring();
+    z2.inputPaths = { (tmp / "single.txt").wstring() };
+    CHECK(engine.Create(z2, nullptr, cancel).ok, "Create one_file.zip");
+    auto p2 = engine.Probe(z2.outputPath);
+    CHECK(p2.ok && p2.smartLayout == "single_root_file", "Probe single_root_file");
+
+    // 4. Smart layout: multi_root
+    CreateRequest z3;
+    z3.format = "zip";
+    z3.outputPath = (tmp / "multi.zip").wstring();
+    z3.inputPaths = { (tmp / "src_multi" / "a.txt").wstring(), (tmp / "src_multi" / "b.txt").wstring() };
+    CHECK(engine.Create(z3, nullptr, cancel).ok, "Create multi.zip");
+    auto p3 = engine.Probe(z3.outputPath);
+    CHECK(p3.ok && p3.smartLayout == "multi_root", "Probe multi_root");
+
+    // Verify smart extract behavior
+    ExtractRequest e1; e1.archivePath = z1.outputPath; e1.destDir = (tmp / "out1").wstring(); e1.mode = "smart";
+    CHECK(engine.Extract(e1, nullptr, cancel).ok, "Smart extract single_root_dir");
+    CHECK(fs::exists(tmp / "out1" / "rootdir" / "hello.txt"), "Single root dir extracted without double nesting");
+
+    ExtractRequest e3; e3.archivePath = z3.outputPath; e3.destDir = (tmp / "out3").wstring(); e3.mode = "smart";
+    CHECK(engine.Extract(e3, nullptr, cancel).ok, "Smart extract multi_root");
+    CHECK(fs::exists(tmp / "out3" / "multi" / "a.txt") && fs::exists(tmp / "out3" / "multi" / "b.txt"), "Multi root placed inside <name>/");
+
+    // 5. Encrypted 7z (with encrypted headers) via in-memory password buffer
+    CreateRequest c7z;
+    c7z.format = "7z";
+    c7z.outputPath = (tmp / "secret.7z").wstring();
+    c7z.inputPaths = { (tmp / "single.txt").wstring() };
+    c7z.password.assign(L"MyPipeSecret#2026");
+    c7z.encryptHeaders = true;
+    CHECK(engine.Create(c7z, nullptr, cancel).ok, "Create encrypted 7z");
+
+    auto p7z = engine.Probe(c7z.outputPath);
+    CHECK(p7z.ok && p7z.isEncrypted, "Probe detects encrypted headers");
+
+    ExtractRequest badPwdReq;
+    badPwdReq.archivePath = c7z.outputPath;
+    badPwdReq.destDir = (tmp / "out_badpwd").wstring();
+    badPwdReq.passwords.emplace_back(L"wrong-pwd");
+    auto badRes = engine.Extract(badPwdReq, nullptr, cancel);
+    CHECK(!badRes.ok && badRes.code == "ERR_BAD_PASSWORD", "Wrong password rejected");
+
+    ExtractRequest goodPwdReq;
+    goodPwdReq.archivePath = c7z.outputPath;
+    goodPwdReq.destDir = (tmp / "out_goodpwd").wstring();
+    goodPwdReq.passwords.emplace_back(L"wrong-1");
+    goodPwdReq.passwords.emplace_back(L"MyPipeSecret#2026");
+    auto goodRes = engine.Extract(goodPwdReq, nullptr, cancel);
+    CHECK(goodRes.ok && goodRes.matchedPasswordIndex.value_or(-1) == 1, "Candidate password auto-match index 1");
+    CHECK(fs::exists(tmp / "out_goodpwd" / "single.txt"), "Encrypted 7z extracted");
+
+    // 6. tar.zst two-stage pipeline
+    CreateRequest tzst;
+    tzst.format = "tar.zst";
+    tzst.outputPath = (tmp / "bundle.tar.zst").wstring();
+    tzst.inputPaths = { (tmp / "src_multi" / "a.txt").wstring(), (tmp / "src_multi" / "b.txt").wstring() };
+    CHECK(engine.Create(tzst, nullptr, cancel).ok, "Create tar.zst");
+    CHECK(fs::exists(tzst.outputPath), "tar.zst file created");
+
+    // 7. Real Zip Slip & POSIX symlink malicious zip interception
+    fs::path evilZip = tmp / "evil_slip.zip";
+    CHECK(WriteRawZip(evilZip, { { "../pwned.txt", "boom", 0, 3 } }), "Write evil_slip.zip");
+    ExtractRequest ev1; ev1.archivePath = evilZip.wstring(); ev1.destDir = (tmp / "safe_dest" / "inner").wstring(); ev1.mode = "here";
+    auto ev1Res = engine.Extract(ev1, nullptr, cancel);
+    CHECK(!ev1Res.ok && ev1Res.code == "ERR_PATH_TRAVERSAL", "Real Zip Slip blocked");
+    CHECK(!fs::exists(tmp / "safe_dest" / "pwned.txt"), "No escape file written");
+
+    fs::path evilSymZip = tmp / "evil_symlink.zip";
+    uint32_t symlinkAttr = (0120777u << 16);
+    CHECK(WriteRawZip(evilSymZip, { { "link.txt", "C:\\Windows\\System32\\cmd.exe", symlinkAttr, 3 } }), "Write evil_symlink.zip");
+    ExtractRequest ev2; ev2.archivePath = evilSymZip.wstring(); ev2.destDir = (tmp / "safe_sym").wstring(); ev2.mode = "here";
+    auto ev2Res = engine.Extract(ev2, nullptr, cancel);
+    CHECK(!ev2Res.ok && ev2Res.code == "ERR_SYMLINK_BLOCKED", "Real POSIX symlink blocked");
+
+    // 8. MOTW inheritance and sandbox ZoneId=3
+    CHECK(MotwUtil::WriteSandboxMotw(z2.outputPath), "Write MOTW to source archive");
+    ExtractRequest motwReq;
+    motwReq.archivePath = z2.outputPath;
+    motwReq.destDir = (tmp / "out_motw").wstring();
+    motwReq.mode = "here";
+    motwReq.inheritMotw = true;
+    auto motwRes = engine.Extract(motwReq, nullptr, cancel);
+    CHECK(motwRes.ok && motwRes.motwApplied, "MOTW inherited on extract");
+    CHECK(MotwUtil::ReadMotw((tmp / "out_motw" / "single.txt").wstring()).find("ZoneId=3") != std::string::npos, "ZoneId=3 present on extracted file");
+
+    fs::remove_all(tmp, ec);
+    CoUninitialize();
+}
+
+int main() {
+    TestPathSanitizer();
+    TestSecureBufferAndPipeDacl();
+    TestEngineEndToEnd();
+
+    std::cout << "ArchiveHelperTests: " << g_passed << " passed, " << g_failed << " failed.\n";
+    return g_failed == 0 ? 0 : 1;
+}

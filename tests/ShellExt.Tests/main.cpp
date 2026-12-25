@@ -1,0 +1,57 @@
+#include "ShellExtCore.hpp"
+
+#include <objbase.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+namespace fs = std::filesystem;
+using namespace quickarc::shell;
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+#define CHECK(expr, msg) do { \
+    if (expr) { g_passed++; } \
+    else { g_failed++; std::cerr << "[FAIL] " << msg << " (" << __LINE__ << ")\n"; } \
+} while (0)
+
+int main() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    CHECK(ShellExtCore::IsArchivePath(L"C:\\a\\b.zip"), "zip detected");
+    CHECK(ShellExtCore::IsArchivePath(L"C:\\a\\b.tar.zst"), "tar.zst detected");
+    CHECK(ShellExtCore::IsArchivePath(L"C:\\a\\b.rar"), "rar detected");
+    CHECK(ShellExtCore::IsArchivePath(L"C:\\a\\b.7z.001"), "001 detected");
+    CHECK(!ShellExtCore::IsArchivePath(L"C:\\a\\notes.txt"), "txt not archive");
+
+    auto arcMenu = ShellExtCore::BuildMenuItems({ L"C:\\data\\资料包.7z" });
+    CHECK(arcMenu.size() == 4, "Archive menu has exactly 4 zero-clutter items");
+    CHECK(arcMenu[0].action == "smart-extract", "First item is smart-extract");
+    CHECK(arcMenu[2].label.find(L"资料包") != std::wstring::npos, "Extract-to-folder uses archive name");
+
+    auto fileMenu = ShellExtCore::BuildMenuItems({ L"C:\\data\\report.docx" });
+    CHECK(fileMenu.size() == 2, "Normal file menu has 2 direct items");
+    CHECK(fileMenu[0].action == "quick-zip", "First item is quick-zip");
+    CHECK(fileMenu[0].label.find(L"report.zip") != std::wstring::npos, "Quick-zip label matches file name");
+
+    std::wstring lstPath;
+    CHECK(ShellExtCore::WriteTargetsListFile({ L"C:\\中文\\a.zip", L"D:\\b.txt" }, lstPath), "WriteTargetsListFile succeeds");
+    CHECK(fs::exists(lstPath), "Targets list file exists");
+    {
+        std::ifstream f(lstPath, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        CHECK(content.find("a.zip") != std::string::npos && content.find("b.txt") != std::string::npos, "UTF-8 paths persisted");
+    }
+
+    auto cmd = ShellExtCore::BuildLaunchCommandLine(L"C:\\QuickArc\\QuickArc.UI.exe", "smart-extract", lstPath);
+    CHECK(cmd.find(L"--action smart-extract --targets-file") != std::wstring::npos, "Command line matches contract");
+
+    std::error_code ec;
+    fs::remove(lstPath, ec);
+    CoUninitialize();
+
+    std::cout << "ShellExtTests: " << g_passed << " passed, " << g_failed << " failed.\n";
+    return g_failed == 0 ? 0 : 1;
+}

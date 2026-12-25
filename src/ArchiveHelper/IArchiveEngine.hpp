@@ -1,0 +1,122 @@
+#pragma once
+
+#include "PathSanitizer.hpp"
+#include "SecureBuffer.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace quickarc {
+
+struct ProgressInfo {
+    uint64_t completedBytes = 0;
+    uint64_t totalBytes = 0;
+    int percent = 0;
+    std::wstring currentFile;
+};
+
+using ProgressCallback = std::function<void(const ProgressInfo&)>;
+
+struct ProbeResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    std::string format;
+    bool isEncrypted = false;
+    bool isMultiVolume = false;
+    bool isSolid = false;
+    uint32_t entryCount = 0;
+    uint64_t totalUncompressedBytes = 0;
+    std::string smartLayout = "empty"; // single_root_dir | single_root_file | multi_root | empty
+    std::wstring suggestedFolderName;
+    std::string readOnlyReason; // non-empty for rar / iso / multivolume
+};
+
+struct ArchiveEntry {
+    uint32_t entryIndex = 0;
+    std::wstring path;
+    uint64_t size = 0;
+    uint64_t packedSize = 0;
+    uint32_t crc32 = 0;
+    std::string mtimeUtc;
+    bool isDir = false;
+    bool isEncrypted = false;
+    bool isSymlink = false;
+    std::string safetyFlag = "OK"; // OK | ERR_PATH_TRAVERSAL | ERR_SYMLINK_BLOCKED
+};
+
+struct ListResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    std::vector<ArchiveEntry> entries;
+    std::vector<CaseCollision> caseCollisions;
+    std::optional<int> matchedPasswordIndex;
+};
+
+struct ExtractRequest {
+    std::wstring archivePath;
+    std::wstring destDir;
+    std::string mode = "smart"; // smart | here | to_folder | selected
+    std::vector<uint32_t> entryIndices;
+    std::string conflictPolicy = "overwrite"; // overwrite | skip | rename
+    std::vector<SecureStringBuffer> passwords;
+    bool inheritMotw = true;
+    bool sandboxMode = false;
+};
+
+struct ExtractResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    uint32_t extractedCount = 0;
+    std::wstring resolvedOutputDir;
+    std::optional<int> matchedPasswordIndex;
+    bool motwApplied = false;
+};
+
+struct CreateRequest {
+    std::string format = "zip"; // zip | 7z | zst | tar | tar.gz | tar.zst
+    std::wstring outputPath;
+    std::vector<std::wstring> inputPaths;
+    std::string level = "normal"; // fast | normal | ultra
+    SecureStringBuffer password;
+    bool encryptHeaders = false;
+    uint64_t volumeSizeBytes = 0;
+};
+
+struct CreateResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    std::wstring outputPath;
+    uint64_t archiveBytes = 0;
+    uint32_t entryCount = 0;
+};
+
+struct TestResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    uint32_t testedCount = 0;
+    bool passed = false;
+    std::optional<int> matchedPasswordIndex;
+};
+
+// Abstract archive engine interface (v1: SevenZipEngine; reserved slot: UnRAR.dll fallback).
+class IArchiveEngine {
+public:
+    virtual ~IArchiveEngine() = default;
+
+    virtual ProbeResult Probe(const std::wstring& archivePath) = 0;
+    virtual ListResult List(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords) = 0;
+    virtual ExtractResult Extract(const ExtractRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
+    virtual CreateResult Create(const CreateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
+    virtual TestResult Test(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
+};
+
+} // namespace quickarc

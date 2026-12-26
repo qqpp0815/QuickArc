@@ -64,6 +64,13 @@ bool MotwUtil::CopyMotw(const std::wstring& sourceArchivePath, const std::wstrin
     return WriteRawStream(targetFilePath, motw);
 }
 
+bool MotwUtil::WriteRawMotw(const std::wstring& targetFilePath, const std::string& rawMotwContent) {
+    if (rawMotwContent.empty()) {
+        return false;
+    }
+    return WriteRawStream(targetFilePath, rawMotwContent);
+}
+
 bool MotwUtil::WriteSandboxMotw(const std::wstring& targetFilePath) {
     static constexpr const char* kInternetZone = "[ZoneTransfer]\r\nZoneId=3\r\n";
     return WriteRawStream(targetFilePath, kInternetZone);

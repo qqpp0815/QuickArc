@@ -14,7 +14,7 @@ class IArchiveEngine;
 
 class NamedPipeServer {
 public:
-    static constexpr uint32_t kMaxFrameBytes = 4u * 1024u * 1024u; // 4 MiB
+    static constexpr uint32_t kMaxFrameBytes = 32u * 1024u * 1024u; // 32 MiB
 
     NamedPipeServer(std::wstring pipeName, IArchiveEngine& engine);
     ~NamedPipeServer();
@@ -32,8 +32,8 @@ public:
     bool SendJsonFrame(const std::string& jsonUtf8);
 
     // Reads a single frame from the pipe. Returns false on EOF/error.
-    static bool ReadFrame(HANDLE pipe, std::string& outUtf8);
-    static bool WriteFrame(HANDLE pipe, const std::string& utf8);
+    static bool ReadFrame(HANDLE pipe, std::string& outUtf8, HANDLE evHandle = nullptr);
+    static bool WriteFrame(HANDLE pipe, const std::string& utf8, HANDLE evHandle = nullptr);
 
 private:
     void HandleRequest(const std::string& rawJson);
@@ -47,6 +47,8 @@ private:
     std::wstring pipeName_;
     IArchiveEngine& engine_;
     HANDLE pipe_ = INVALID_HANDLE_VALUE;
+    HANDLE readEvent_ = nullptr;
+    HANDLE writeEvent_ = nullptr;
     std::mutex writeMutex_;
     std::mutex cancelMutex_;
     std::unordered_map<std::string, std::shared_ptr<std::atomic_bool>> activeCancels_;

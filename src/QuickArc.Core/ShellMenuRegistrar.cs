@@ -16,6 +16,29 @@ public static class ShellMenuRegistrar
         return key?.GetValue(null) as string == ClassicClsid;
     }
 
+    public static void SyncIfRegistered(string shellExtDllPath, string uiExePath)
+    {
+        try
+        {
+            if (!IsClassicRegistered()) return;
+            if (!File.Exists(shellExtDllPath)) return;
+
+            using (var appKey = Registry.CurrentUser.CreateSubKey(AppRegPath))
+            {
+                if (!string.IsNullOrEmpty(uiExePath) && File.Exists(uiExePath))
+                    appKey?.SetValue("ExePath", uiExePath, RegistryValueKind.String);
+            }
+
+            using var inproc = Registry.CurrentUser.CreateSubKey(ClsidRegPath + @"\InprocServer32");
+            inproc?.SetValue(null, shellExtDllPath, RegistryValueKind.String);
+            inproc?.SetValue("ThreadingModel", "Apartment", RegistryValueKind.String);
+        }
+        catch
+        {
+            // Best-effort sync; do not block app startup.
+        }
+    }
+
     public static void RegisterClassic(string shellExtDllPath, string uiExePath)
     {
         if (!File.Exists(shellExtDllPath))

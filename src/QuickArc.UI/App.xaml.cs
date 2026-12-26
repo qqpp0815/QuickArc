@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Threading;
 using QuickArc.Core;
 
 namespace QuickArc.UI;
@@ -10,69 +11,133 @@ public partial class App : Application
     public static PasswordVault Vault { get; private set; } = new();
     public static RuntimePaths Runtime { get; private set; } = new("", "", "", "", false);
 
+    private static string CrashLogPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "QuickArc", "logs", "crash.log");
+
     protected override async void OnStartup(StartupEventArgs e)
     {
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+
         base.OnStartup(e);
-        Runtime = RuntimeBootstrapper.EnsureReady();
-        Settings = AppSettings.Load();
-        Vault = new PasswordVault();
-
-        string action = "";
-        string targetsFile = "";
-        var positional = new List<string>();
-
-        for (int i = 0; i < e.Args.Length; i++)
+        try
         {
-            switch (e.Args[i])
+            Runtime = RuntimeBootstrapper.EnsureReady();
+            Settings = AppSettings.Load();
+            Vault = new PasswordVault();
+            ThemeManager.ApplyTheme(Settings.Theme);
+
+            string action = "";
+            string targetsFile = "";
+            var positional = new List<string>();
+
+            for (int i = 0; i < e.Args.Length; i++)
             {
-                case "--action" when i + 1 < e.Args.Length:
-                    action = e.Args[++i].ToLowerInvariant();
-                    break;
-                case "--targets-file" when i + 1 < e.Args.Length:
-                    targetsFile = e.Args[++i];
-                    break;
-                default:
-                    positional.Add(e.Args[i]);
-                    break;
+                switch (e.Args[i])
+                {
+                    case "--action" when i + 1 < e.Args.Length:
+                        action = e.Args[++i].ToLowerInvariant();
+                        break;
+                    case "--targets-file" when i + 1 < e.Args.Length:
+                        targetsFile = e.Args[++i];
+                        break;
+                    default:
+                        positional.Add(e.Args[i]);
+                        break;
+                }
             }
-        }
 
-        var targets = !string.IsNullOrEmpty(targetsFile)
-            ? SmartExtractPlanner.ReadAndDeleteTargetsFile(targetsFile)
-            : positional;
+            var targets = !string.IsNullOrEmpty(targetsFile)
+                ? SmartExtractPlanner.ReadAndDeleteTargetsFile(targetsFile)
+                : positional;
 
-        if (action is "smart-extract" or "extract-here" or "extract-to-folder")
-        {
-            if (targets.Count == 0) { Shutdown(0); return; }
-            string mode = action switch
+            if (action is "smart-extract" or "extract-here" or "extract-to-folder")
             {
-                "extract-here" => "here",
-                "extract-to-folder" => "to_folder",
-                _ => "smart"
-            };
-            var win = new ProgressWindow();
-            win.Show();
-            await win.RunExtractBatchAsync(targets, mode);
-            return;
-        }
+                if (targets.Count == 0) { Shutdown(0); return; }
+                string mode = action switch
+                {
+                    "extract-here" => "here",
+                    "extract-to-folder" => "to_folder",
+                    _ => "smart"
+                };
+                var win = new ProgressWindow();
+                win.Show();
+                WindowHelper.BringToFront(win);
+                await win.RunExtractBatchAsync(targets, mode);
+                return;
+            }
 
-        if (action == "quick-zip")
+            if (action == "quick-zip")
+            {
+                if (targets.Count == 0) { Shutdown(0); return; }
+                var win = new ProgressWindow();
+                win.Show();
+                WindowHelper.BringToFront(win);
+                await win.RunQuickZipAsync(targets);
+                return;
+            }
+
+            if (action == "add-to-archive")
+            {
+                var dlg = new CompressDialog(targets);
+                dlg.Show();
+                WindowHelper.BringToFront(dlg);
+                return;
+            }
+
+            var main = new MainWindow(targets.FirstOrDefault());
+            main.Show();
+            WindowHelper.BringToFront(main);
+        }
+        catch (Exception ex)
         {
-            if (targets.Count == 0) { Shutdown(0); return; }
-            var win = new ProgressWindow();
-            win.Show();
-            await win.RunQuickZipAsync(targets);
-            return;
+            LogAndShowError("QuickArc 启动异常", ex);
+            Shutdown(1);
         }
+    }
 
-        if (action == "add-to-archive")
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        LogAndShowError("QuickArc 运行异常", e.Exception);
+        e.Handled = true;
+    }
+
+    private void OnDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        if (e.ExceptionObject is Exception ex)
         {
-            var dlg = new CompressDialog(targets);
-            dlg.Show();
-            return;
+            LogCrash(ex);
         }
+    }
 
-        var main = new MainWindow(targets.FirstOrDefault());
-        main.Show();
+    private static void LogAndShowError(string title, Exception ex)
+    {
+        LogCrash(ex);
+        try
+        {
+            MessageBox.Show(
+                $"{ex.Message}\n\n详细日志已写入：\n{CrashLogPath}",
+                title,
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        catch
+        {
+            // Swallow secondary UI errors.
+        }
+    }
+
+    private static void LogCrash(Exception ex)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(CrashLogPath)!);
+            File.AppendAllText(CrashLogPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {ex}\n\n");
+        }
+        catch
+        {
+            // Best-effort crash logging.
+        }
     }
 }

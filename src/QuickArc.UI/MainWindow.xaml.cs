@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using Microsoft.Win32;
 using QuickArc.Core;
 
@@ -17,6 +18,13 @@ public partial class MainWindow : Window
     private string _currentFolder = "";
     private string? _activePassword;
     private Point _dragStartPoint;
+    private string _sortColumn = "名称";
+    private bool _sortAscending = true;
+
+    private static readonly HashSet<string> ArchiveExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".tzst", ".iso", ".001"
+    };
 
     private sealed class EntryRow
     {
@@ -24,15 +32,27 @@ public partial class MainWindow : Window
         public string FullPath { get; init; } = "";
         public string Name { get; init; } = "";
         public string Kind { get; init; } = "";
+        public ulong RawSize { get; init; }
+        public ulong PackedSize { get; init; }
         public string SizeText { get; init; } = "";
-        public string MtimeUtc { get; init; } = "";
+        public string PackedSizeText { get; init; } = "";
+        public string RatioText { get; init; } = "";
+        public string MtimeLocal { get; init; } = "";
         public string SafetyBadge { get; init; } = "";
+        public Geometry? IconGeo { get; init; }
+        public Brush? IconBrush { get; init; }
+        public Brush? BadgeBg { get; init; }
+        public Brush? BadgeFg { get; init; }
         public uint? EntryIndex { get; init; }
     }
 
     public MainWindow(string? initialArchive = null)
     {
         InitializeComponent();
+        ThemeManager.RegisterWindow(this);
+        UpdateThemeIcon();
+        UpdateShellMenuDot();
+        ThreadBadge.Text = $"⚡ 多线程引擎 · {Environment.ProcessorCount} 线程";
         Closed += async (_, _) => await _client.DisposeAsync();
         if (!string.IsNullOrEmpty(initialArchive) && File.Exists(initialArchive))
         {
@@ -40,11 +60,24 @@ public partial class MainWindow : Window
         }
     }
 
+    private void UpdateThemeIcon()
+    {
+        ThemeIcon.Data = (Geometry)FindResource(ThemeManager.IsDark ? "IconSun" : "IconMoon");
+    }
+
+    private void UpdateShellMenuDot()
+    {
+        bool reg = ShellMenuRegistrar.IsClassicRegistered();
+        ShellStatusDot.Fill = (Brush)FindResource(reg ? "BadgeSuccessDot" : "TextMuted");
+        ShellMenuBtn.ToolTip = reg ? "右键菜单已启用（点击卸载）" : "点击为当前用户启用右键菜单（免管理员）";
+    }
+
     private async Task OpenArchiveAsync(string path)
     {
         _archivePath = path;
         _currentFolder = "";
         _activePassword = null;
+        SearchBox.Text = "";
         Title = $"QuickArc — {Path.GetFileName(path)}";
         PathBar.Text = path;
         StatusText.Text = "正在读取归档结构…";
@@ -58,19 +91,22 @@ public partial class MainWindow : Window
         _probe = probe.Data;
         ReadOnlyBadge.Visibility = _probe.IsReadOnly ? Visibility.Visible : Visibility.Collapsed;
         ReadOnlyText.Text = _probe.IsReadOnly ? $"只读 · {_probe.Format}" : _probe.Format;
-        LayoutHint.Text = _probe.SmartLayout switch
+
+        string hint = _probe.SmartLayout switch
         {
             "single_root_dir" => "智能解压：直出根目录",
             "single_root_file" => "智能解压：直出单文件",
             "multi_root" => $"智能解压：建「{_probe.SuggestedFolderName}\\」",
             _ => ""
         };
+        LayoutHint.Text = hint;
+        LayoutHintPill.Visibility = string.IsNullOrEmpty(hint) ? Visibility.Collapsed : Visibility.Visible;
 
         var candidates = App.Settings.PasswordVaultEnabled ? App.Vault.GetCandidates() : new List<string>();
         var listRes = await _client.ListAsync(path, candidates);
         while (!listRes.Ok && listRes.Code == "ERR_BAD_PASSWORD")
         {
-            var dlg = new PasswordDialog($"「{Path.GetFileName(path)}」文件头已加密，请输入密码：");
+            var dlg = new PasswordDialog($"「{Path.GetFileName(path)}」文件头已加密，请输入密码：") { Owner = this };
             if (dlg.ShowDialog() != true) return;
             _activePassword = dlg.Password;
             if (dlg.SaveToVault && !string.IsNullOrEmpty(dlg.Password))
@@ -90,12 +126,20 @@ public partial class MainWindow : Window
         }
 
         _allEntries = listRes.Data.Entries;
+        EmptyStatePanel.Visibility = Visibility.Collapsed;
+        BrowserGrid.Visibility = Visibility.Visible;
         BuildFolderTree();
         RefreshEntryView();
 
+        ulong totalRaw = 0, totalPacked = 0;
+        foreach (var e in _allEntries)
+        {
+            if (!e.IsDir) { totalRaw += e.Size; totalPacked += e.PackedSize; }
+        }
         int blocked = _allEntries.Count(e => e.SafetyFlag != "OK");
+        string ratio = totalRaw > 0 && totalPacked > 0 ? $"（{Math.Min(100, (int)Math.Round(totalPacked * 100.0 / totalRaw))}%）" : "";
         string collHint = listRes.Data.CaseCollisions.Count > 0 ? $" | ⚠ 大小写冲突 {listRes.Data.CaseCollisions.Count} 组" : "";
-        StatusText.Text = $"共 {_allEntries.Count} 项 | 格式 {_probe.Format} | 拦截风险项 {blocked}{collHint}";
+        StatusText.Text = $"共 {_allEntries.Count} 项 · {FormatSize(totalRaw)} → {FormatSize(totalPacked)}{ratio} | 格式 {_probe.Format} | 拦截风险项 {blocked}{collHint}";
     }
 
     private void BuildFolderTree()
@@ -128,53 +172,135 @@ public partial class MainWindow : Window
 
     private void RefreshEntryView()
     {
+        string query = SearchBox.Text.Trim();
         var rows = new List<EntryRow>();
-        var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        string prefix = string.IsNullOrEmpty(_currentFolder) ? "" : _currentFolder.Trim('\\') + "\\";
+        var folderIcon = (Geometry)FindResource("IconFolder");
+        var fileIcon = (Geometry)FindResource("IconFile");
+        var folderBrush = (Brush)FindResource("AccentBrush");
+        var fileBrush = (Brush)FindResource("TextMuted");
+        var okBg = (Brush)FindResource("BadgeSuccessBg");
+        var okFg = (Brush)FindResource("BadgeSuccessFg");
+        var warnBg = (Brush)FindResource("BadgeWarnBg");
+        var warnFg = (Brush)FindResource("BadgeWarnFg");
+        var dangerBg = (Brush)FindResource("BadgeDangerBg");
+        var dangerFg = (Brush)FindResource("BadgeDangerFg");
 
-        foreach (var e in _allEntries)
+        if (!string.IsNullOrEmpty(query))
         {
-            string norm = e.Path.Replace('/', '\\').Trim('\\');
-            if (!string.IsNullOrEmpty(prefix) && !norm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                continue;
-            string rest = norm[prefix.Length..];
-            if (string.IsNullOrEmpty(rest)) continue;
-
-            int slash = rest.IndexOf('\\');
-            if (slash >= 0 || e.IsDir)
+            // Flat live search across entire archive
+            foreach (var e in _allEntries)
             {
-                string dirName = slash >= 0 ? rest[..slash] : rest;
-                if (seenDirs.Add(dirName))
-                {
-                    rows.Add(new EntryRow
-                    {
-                        IsDir = true,
-                        FullPath = string.IsNullOrEmpty(prefix) ? dirName : prefix + dirName,
-                        Name = "📁 " + dirName,
-                        Kind = "文件夹",
-                        SafetyBadge = e.SafetyFlag == "OK" ? "✓" : "⚠ " + e.SafetyFlag
-                    });
-                }
+                string norm = e.Path.Replace('/', '\\').Trim('\\');
+                if (!norm.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
+                rows.Add(CreateEntryRow(e, norm, norm, folderIcon, fileIcon, folderBrush, fileBrush, okBg, okFg, warnBg, warnFg, dangerBg, dangerFg));
             }
-            else
+        }
+        else
+        {
+            var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string prefix = string.IsNullOrEmpty(_currentFolder) ? "" : _currentFolder.Trim('\\') + "\\";
+
+            foreach (var e in _allEntries)
             {
-                bool danger = DangerFileGuard.IsDangerousEntry(norm);
-                rows.Add(new EntryRow
+                string norm = e.Path.Replace('/', '\\').Trim('\\');
+                if (!string.IsNullOrEmpty(prefix) && !norm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string rest = norm[prefix.Length..];
+                if (string.IsNullOrEmpty(rest)) continue;
+
+                int slash = rest.IndexOf('\\');
+                if (slash >= 0 || e.IsDir)
                 {
-                    IsDir = false,
-                    FullPath = norm,
-                    Name = rest,
-                    Kind = Path.GetExtension(rest).TrimStart('.').ToUpperInvariant(),
-                    SizeText = FormatSize(e.Size),
-                    MtimeUtc = e.MtimeUtc,
-                    SafetyBadge = e.SafetyFlag != "OK" ? "⚠ 拦截" : (danger ? "⚠ 可执行" : "✓"),
-                    EntryIndex = e.EntryIndex
-                });
+                    string dirName = slash >= 0 ? rest[..slash] : rest;
+                    if (seenDirs.Add(dirName))
+                    {
+                        bool unsafeDir = e.SafetyFlag != "OK";
+                        rows.Add(new EntryRow
+                        {
+                            IsDir = true,
+                            FullPath = string.IsNullOrEmpty(prefix) ? dirName : prefix + dirName,
+                            Name = dirName,
+                            Kind = "文件夹",
+                            IconGeo = folderIcon,
+                            IconBrush = folderBrush,
+                            SafetyBadge = unsafeDir ? "⚠ 拦截" : "✓ 安全",
+                            BadgeBg = unsafeDir ? dangerBg : okBg,
+                            BadgeFg = unsafeDir ? dangerFg : okFg
+                        });
+                    }
+                }
+                else
+                {
+                    rows.Add(CreateEntryRow(e, norm, rest, folderIcon, fileIcon, folderBrush, fileBrush, okBg, okFg, warnBg, warnFg, dangerBg, dangerFg));
+                }
             }
         }
 
-        EntryList.ItemsSource = rows.OrderByDescending(r => r.IsDir).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        IOrderedEnumerable<EntryRow> ordered = _sortColumn switch
+        {
+            "类型" => _sortAscending ? rows.OrderByDescending(r => r.IsDir).ThenBy(r => r.Kind) : rows.OrderByDescending(r => r.IsDir).ThenByDescending(r => r.Kind),
+            "原始大小" => _sortAscending ? rows.OrderByDescending(r => r.IsDir).ThenBy(r => r.RawSize) : rows.OrderByDescending(r => r.IsDir).ThenByDescending(r => r.RawSize),
+            "压缩大小" => _sortAscending ? rows.OrderByDescending(r => r.IsDir).ThenBy(r => r.PackedSize) : rows.OrderByDescending(r => r.IsDir).ThenByDescending(r => r.PackedSize),
+            "修改时间" => _sortAscending ? rows.OrderByDescending(r => r.IsDir).ThenBy(r => r.MtimeLocal) : rows.OrderByDescending(r => r.IsDir).ThenByDescending(r => r.MtimeLocal),
+            _ => _sortAscending ? rows.OrderByDescending(r => r.IsDir).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase) : rows.OrderByDescending(r => r.IsDir).ThenByDescending(r => r.Name, StringComparer.OrdinalIgnoreCase)
+        };
+        EntryList.ItemsSource = ordered.ToList();
         PathBar.Text = string.IsNullOrEmpty(_currentFolder) ? (_archivePath ?? "") : $"{_archivePath}\\{_currentFolder}";
+    }
+
+    private static EntryRow CreateEntryRow(
+        ArchiveEntryItem e, string fullPath, string displayName,
+        Geometry folderIcon, Geometry fileIcon, Brush folderBrush, Brush fileBrush,
+        Brush okBg, Brush okFg, Brush warnBg, Brush warnFg, Brush dangerBg, Brush dangerFg)
+    {
+        bool danger = !e.IsDir && DangerFileGuard.IsDangerousEntry(fullPath);
+        bool blocked = e.SafetyFlag != "OK";
+        string ratio = !e.IsDir && e.Size > 0 && e.PackedSize > 0
+            ? $"{Math.Min(100, (int)Math.Round(e.PackedSize * 100.0 / e.Size))}%"
+            : "-";
+        return new EntryRow
+        {
+            IsDir = e.IsDir,
+            FullPath = fullPath,
+            Name = displayName,
+            Kind = e.IsDir ? "文件夹" : Path.GetExtension(displayName).TrimStart('.').ToUpperInvariant(),
+            RawSize = e.Size,
+            PackedSize = e.PackedSize,
+            SizeText = e.IsDir ? "-" : FormatSize(e.Size),
+            PackedSizeText = e.IsDir ? "-" : (e.PackedSize > 0 ? FormatSize(e.PackedSize) : "-"),
+            RatioText = ratio,
+            MtimeLocal = FormatLocalTime(e.MtimeUtc),
+            IconGeo = e.IsDir ? folderIcon : fileIcon,
+            IconBrush = e.IsDir ? folderBrush : fileBrush,
+            SafetyBadge = blocked ? "⚠ 拦截" : (danger ? "⚠ 可执行" : "✓ 安全"),
+            BadgeBg = blocked ? dangerBg : (danger ? warnBg : okBg),
+            BadgeFg = blocked ? dangerFg : (danger ? warnFg : okFg),
+            EntryIndex = e.EntryIndex
+        };
+    }
+
+    private void EntryList_HeaderClick(object sender, RoutedEventArgs e)
+    {
+        if (e.OriginalSource is GridViewColumnHeader header && header.Content is string col)
+        {
+            if (_sortColumn == col) _sortAscending = !_sortAscending;
+            else { _sortColumn = col; _sortAscending = true; }
+            RefreshEntryView();
+        }
+    }
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        SearchPlaceholder.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+        if (_archivePath is not null) RefreshEntryView();
+    }
+
+    private void ThemeToggle_Click(object sender, RoutedEventArgs e)
+    {
+        ThemeManager.ToggleTheme();
+        UpdateThemeIcon();
+        UpdateShellMenuDot();
+        if (_archivePath is not null) RefreshEntryView();
     }
 
     private async void EntryList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
@@ -183,6 +309,7 @@ public partial class MainWindow : Window
         if (row.IsDir)
         {
             _currentFolder = row.FullPath;
+            SearchBox.Text = "";
             RefreshEntryView();
             return;
         }
@@ -280,7 +407,7 @@ public partial class MainWindow : Window
     private async void SmartExtract_Click(object sender, RoutedEventArgs e)
     {
         if (string.IsNullOrEmpty(_archivePath)) return;
-        var win = new ProgressWindow();
+        var win = new ProgressWindow { Owner = this };
         win.Show();
         await win.RunExtractBatchAsync(new[] { _archivePath }, "smart");
     }
@@ -290,10 +417,10 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(_archivePath)) return;
         var dlg = new OpenFolderDialog { Title = "选择解压目标文件夹" };
         if (dlg.ShowDialog() != true) return;
-        var prog = new ProgressWindow();
+        var prog = new ProgressWindow { Owner = this };
         prog.Show();
         await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
-        var res = await client.ExtractAsync(_archivePath, dlg.FolderName, "smart", null, "overwrite", BuildPasswordList(), true, false);
+        var res = await client.ExtractAsync(_archivePath, dlg.FolderName, "smart", null, "overwrite", BuildPasswordList(), true, false, prog.CreateProgressReporter());
         prog.Close();
         if (!res.Ok) MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "解压失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         else StatusText.Text = $"已解压到：{res.Data?.ResolvedOutputDir}";
@@ -303,7 +430,7 @@ public partial class MainWindow : Window
     {
         var dlg = new OpenFileDialog { Multiselect = true, Title = "选择要压缩的文件" };
         if (dlg.ShowDialog() != true) return;
-        new CompressDialog(dlg.FileNames).ShowDialog();
+        new CompressDialog(dlg.FileNames) { Owner = this }.ShowDialog();
     }
 
     private async void Test_Click(object sender, RoutedEventArgs e)
@@ -356,6 +483,7 @@ public partial class MainWindow : Window
                     StatusText.Text = "已启用 QuickArc 右键菜单（Win10 直接可用，Win11 在「显示更多选项」中）";
                 }
             }
+            UpdateShellMenuDot();
         }
         catch (Exception ex)
         {
@@ -363,19 +491,51 @@ public partial class MainWindow : Window
         }
     }
 
+    private void Window_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
     private async void Window_Drop(object sender, DragEventArgs e)
     {
-        if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0)
+            return;
+
+        if (files.Length == 1 && File.Exists(files[0]) && IsArchiveExtension(files[0]))
         {
             await OpenArchiveAsync(files[0]);
         }
+        else
+        {
+            var dlg = new CompressDialog(files) { Owner = this };
+            dlg.Show();
+            WindowHelper.BringToFront(dlg);
+        }
+    }
+
+    private static bool IsArchiveExtension(string path)
+    {
+        string lower = path.ToLowerInvariant();
+        if (lower.EndsWith(".tar.gz") || lower.EndsWith(".tar.bz2") || lower.EndsWith(".tar.xz") || lower.EndsWith(".tar.zst"))
+            return true;
+        return ArchiveExts.Contains(Path.GetExtension(lower));
     }
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Back) UpDir_Click(sender, e);
+        if (e.Key == Key.Back && !SearchBox.IsKeyboardFocused) UpDir_Click(sender, e);
         else if (e.Key == Key.E && Keyboard.Modifiers == ModifierKeys.Control) SmartExtract_Click(sender, e);
+        else if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) SearchBox.Focus();
         else if (e.Key == Key.F5 && !string.IsNullOrEmpty(_archivePath)) _ = OpenArchiveAsync(_archivePath);
+    }
+
+    private static string FormatLocalTime(string isoUtc)
+    {
+        if (string.IsNullOrEmpty(isoUtc)) return "";
+        if (DateTimeOffset.TryParse(isoUtc, out var dto))
+            return dto.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+        return isoUtc;
     }
 
     private static string FormatSize(ulong bytes)

@@ -8,6 +8,7 @@ public partial class PasswordVaultDialog : Window
     public PasswordVaultDialog()
     {
         InitializeComponent();
+        ThemeManager.RegisterWindow(this);
         EnableCheck.IsChecked = App.Settings.PasswordVaultEnabled;
         RefreshList();
     }
@@ -47,4 +48,6 @@ public partial class PasswordVaultDialog : Window
         App.Vault.Clear();
         RefreshList();
     }
+
+    private void Close_Click(object sender, RoutedEventArgs e) => Close();
 }

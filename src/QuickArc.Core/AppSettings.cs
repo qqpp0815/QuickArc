@@ -8,6 +8,7 @@ public sealed class AppSettings
     public bool OpenFolderAfterExtract { get; set; } = false;
     public string LastCreateFormat { get; set; } = "zip";
     public string LastCreateLevel { get; set; } = "normal";
+    public string Theme { get; set; } = "system"; // system | light | dark
 
     public static string DefaultPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

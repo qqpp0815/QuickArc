@@ -10,7 +10,7 @@ namespace QuickArc.Core;
 
 public sealed class ArchiveHelperClient : IAsyncDisposable
 {
-    private const int MaxFrameBytes = 4 * 1024 * 1024;
+    private const int MaxFrameBytes = 32 * 1024 * 1024;
     private readonly string _helperExePath;
     private Process? _process;
     private NamedPipeClientStream? _pipe;

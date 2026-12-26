@@ -83,8 +83,30 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE InvokeCommand(CMINVOKECOMMANDINFO* pici) override {
-        if (!pici || IS_INTRESOURCE(pici->lpVerb) == FALSE) return E_FAIL;
-        UINT cmdOffset = LOWORD(pici->lpVerb);
+        if (!pici) return E_INVALIDARG;
+        size_t cmdOffset = items_.size();
+        if (IS_INTRESOURCE(pici->lpVerb)) {
+            cmdOffset = LOWORD(pici->lpVerb);
+        } else if (pici->cbSize >= sizeof(CMINVOKECOMMANDINFOEX) && (pici->fMask & CMIC_MASK_UNICODE) != 0) {
+            auto* piciEx = reinterpret_cast<CMINVOKECOMMANDINFOEX*>(pici);
+            if (piciEx->lpVerbW) {
+                std::wstring verbW(piciEx->lpVerbW);
+                std::string verbUtf8;
+                int n = WideCharToMultiByte(CP_UTF8, 0, verbW.data(), static_cast<int>(verbW.size()), nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    verbUtf8.resize(static_cast<size_t>(n));
+                    WideCharToMultiByte(CP_UTF8, 0, verbW.data(), static_cast<int>(verbW.size()), verbUtf8.data(), n, nullptr, nullptr);
+                }
+                for (size_t i = 0; i < items_.size(); ++i) {
+                    if (items_[i].action == verbUtf8) { cmdOffset = i; break; }
+                }
+            }
+        } else if (pici->lpVerb) {
+            std::string verbA(pici->lpVerb);
+            for (size_t i = 0; i < items_.size(); ++i) {
+                if (items_[i].action == verbA) { cmdOffset = i; break; }
+            }
+        }
         if (cmdOffset >= items_.size()) return E_INVALIDARG;
         bool ok = ShellExtCore::LaunchAction(GetModuleDirectory(), items_[cmdOffset].action, selectedPaths_);
         return ok ? S_OK : E_FAIL;

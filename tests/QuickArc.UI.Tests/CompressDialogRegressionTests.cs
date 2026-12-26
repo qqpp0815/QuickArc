@@ -1,0 +1,74 @@
+using System.Windows;
+using System.Windows.Controls;
+using QuickArc.UI;
+using Xunit;
+
+namespace QuickArc.UI.Tests;
+
+public sealed class CompressDialogRegressionTests
+{
+    [Fact]
+    public void CompressDialog_ConstructsWithoutNullReference_AndSwitchesFormats()
+    {
+        Exception? captured = null;
+        string? initialOut = null;
+        string? after7zOut = null;
+        string? afterTzstOut = null;
+        bool closedAfterCancel = false;
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                if (Application.Current is null)
+                {
+                    var app = new Application();
+                    app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                    {
+                        Source = new Uri("pack://application:,,,/QuickArc;component/Themes/LightTheme.xaml", UriKind.Absolute)
+                    });
+                    app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                    {
+                        Source = new Uri("pack://application:,,,/QuickArc;component/Themes/ModernControls.xaml", UriKind.Absolute)
+                    });
+                }
+
+                string sample = Path.Combine(Path.GetTempPath(), $"qa_dlg_{Guid.NewGuid():N}.txt");
+                File.WriteAllText(sample, "regression test");
+                try
+                {
+                    var dlg = new CompressDialog(new[] { sample });
+                    initialOut = dlg.CurrentOutputPath;
+
+                    var fmtCombo = (ComboBox)dlg.FindName("FormatCombo")!;
+                    fmtCombo.SelectedIndex = 1; // 7z
+                    after7zOut = dlg.CurrentOutputPath;
+
+                    fmtCombo.SelectedIndex = 3; // tar.zst
+                    afterTzstOut = dlg.CurrentOutputPath;
+
+                    dlg.Closed += (_, _) => closedAfterCancel = true;
+                    dlg.Close();
+                }
+                finally
+                {
+                    if (File.Exists(sample)) File.Delete(sample);
+                }
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.Null(captured);
+        Assert.NotNull(initialOut);
+        Assert.EndsWith(".zip", initialOut, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".7z", after7zOut, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".tar.zst", afterTzstOut, StringComparison.OrdinalIgnoreCase);
+        Assert.True(closedAfterCancel);
+    }
+}

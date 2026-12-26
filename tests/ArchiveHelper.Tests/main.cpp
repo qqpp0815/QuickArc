@@ -272,13 +272,65 @@ static void TestEngineEndToEnd() {
     CHECK(goodRes.ok && goodRes.matchedPasswordIndex.value_or(-1) == 1, "Candidate password auto-match index 1");
     CHECK(fs::exists(tmp / "out_goodpwd" / "single.txt"), "Encrypted 7z extracted");
 
-    // 6. tar.zst two-stage pipeline
+    // 6. tar.zst & tar.gz streaming pipeline + transparent compound-tar extraction
     CreateRequest tzst;
     tzst.format = "tar.zst";
     tzst.outputPath = (tmp / "bundle.tar.zst").wstring();
     tzst.inputPaths = { (tmp / "src_multi" / "a.txt").wstring(), (tmp / "src_multi" / "b.txt").wstring() };
     CHECK(engine.Create(tzst, nullptr, cancel).ok, "Create tar.zst");
     CHECK(fs::exists(tzst.outputPath), "tar.zst file created");
+
+    ExtractRequest etzst;
+    etzst.archivePath = tzst.outputPath;
+    etzst.destDir = (tmp / "out_tzst").wstring();
+    etzst.mode = "smart";
+    auto etzstRes = engine.Extract(etzst, nullptr, cancel);
+    CHECK(etzstRes.ok, "Transparent extract tar.zst");
+    CHECK(fs::exists(tmp / "out_tzst" / "bundle" / "a.txt") && fs::exists(tmp / "out_tzst" / "bundle" / "b.txt"),
+          "tar.zst extracted directly into bundle/ without leftover .tar");
+    {
+        std::ifstream f(tmp / "out_tzst" / "bundle" / "a.txt");
+        std::string s; f >> s;
+        CHECK(s == "file-a", "tar.zst inner file content exact match");
+    }
+
+    CreateRequest tgz;
+    tgz.format = "tar.gz";
+    tgz.outputPath = (tmp / "bundle.tar.gz").wstring();
+    tgz.inputPaths = { (tmp / "src_multi" / "a.txt").wstring(), (tmp / "src_multi" / "b.txt").wstring() };
+    CHECK(engine.Create(tgz, nullptr, cancel).ok, "Create tar.gz");
+    ExtractRequest etgz;
+    etgz.archivePath = tgz.outputPath;
+    etgz.destDir = (tmp / "out_tgz").wstring();
+    etgz.mode = "smart";
+    auto etgzRes = engine.Extract(etgz, nullptr, cancel);
+    CHECK(etgzRes.ok, "Transparent extract tar.gz");
+    CHECK(fs::exists(tmp / "out_tgz" / "bundle" / "a.txt"), "tar.gz extracted directly into bundle/");
+
+    // 6b. store level (zip & 7z)
+    CreateRequest zStore;
+    zStore.format = "zip";
+    zStore.level = "store";
+    zStore.outputPath = (tmp / "stored.zip").wstring();
+    zStore.inputPaths = { (tmp / "single.txt").wstring() };
+    CHECK(engine.Create(zStore, nullptr, cancel).ok, "Create store zip");
+
+    CreateRequest s7Store;
+    s7Store.format = "7z";
+    s7Store.level = "store";
+    s7Store.outputPath = (tmp / "stored.7z").wstring();
+    s7Store.inputPaths = { (tmp / "single.txt").wstring() };
+    CHECK(engine.Create(s7Store, nullptr, cancel).ok, "Create store 7z");
+
+    // 6c. Canonical destination fast path & WriteRawMotw
+    auto fastSan = PathSanitizer::ResolveInsideCanonicalDestination(L"C:\\Temp\\QuickArcDest\\", L"sub/ok.txt");
+    CHECK(fastSan.ok() && fastSan.resolvedFullPath == L"C:\\Temp\\QuickArcDest\\sub\\ok.txt", "Canonical fast-path ok");
+    auto fastBad = PathSanitizer::ResolveInsideCanonicalDestination(L"C:\\Temp\\QuickArcDest\\", L"..\\evil.txt");
+    CHECK(!fastBad.ok(), "Canonical fast-path blocks traversal");
+    fs::path rawMotwFile = tmp / "raw_motw.txt";
+    { std::ofstream(rawMotwFile) << "x"; }
+    CHECK(MotwUtil::WriteRawMotw(rawMotwFile.wstring(), "[ZoneTransfer]\r\nZoneId=3\r\n"), "WriteRawMotw succeeds");
+    CHECK(MotwUtil::ReadMotw(rawMotwFile.wstring()).find("ZoneId=3") != std::string::npos, "WriteRawMotw persisted");
 
     // 7. Real Zip Slip & POSIX symlink malicious zip interception
     fs::path evilZip = tmp / "evil_slip.zip";

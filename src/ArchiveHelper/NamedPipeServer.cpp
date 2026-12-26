@@ -65,14 +65,14 @@ struct ScopedEvent {
     ScopedEvent& operator=(const ScopedEvent&) = delete;
 };
 
-bool ReadExactOverlapped(HANDLE pipe, void* buffer, DWORD size) {
+bool ReadExactOverlapped(HANDLE pipe, void* buffer, DWORD size, HANDLE evHandle) {
     auto* dst = static_cast<BYTE*>(buffer);
     DWORD totalRead = 0;
     while (totalRead < size) {
-        ScopedEvent ev;
-        if (!ev.handle) return false;
+        if (!evHandle) return false;
+        ResetEvent(evHandle);
         OVERLAPPED ov{};
-        ov.hEvent = ev.handle;
+        ov.hEvent = evHandle;
         DWORD chunk = 0;
         BOOL ok = ReadFile(pipe, dst + totalRead, size - totalRead, &chunk, &ov);
         if (!ok) {
@@ -92,14 +92,14 @@ bool ReadExactOverlapped(HANDLE pipe, void* buffer, DWORD size) {
     return true;
 }
 
-bool WriteAllOverlapped(HANDLE pipe, const void* buffer, DWORD size) {
+bool WriteAllOverlapped(HANDLE pipe, const void* buffer, DWORD size, HANDLE evHandle) {
     const auto* src = static_cast<const BYTE*>(buffer);
     DWORD totalWritten = 0;
     while (totalWritten < size) {
-        ScopedEvent ev;
-        if (!ev.handle) return false;
+        if (!evHandle) return false;
+        ResetEvent(evHandle);
         OVERLAPPED ov{};
-        ov.hEvent = ev.handle;
+        ov.hEvent = evHandle;
         DWORD chunk = 0;
         BOOL ok = WriteFile(pipe, src + totalWritten, size - totalWritten, &chunk, &ov);
         if (!ok) {
@@ -138,12 +138,23 @@ bool ConnectPipeOverlapped(HANDLE pipe) {
 } // namespace
 
 NamedPipeServer::NamedPipeServer(std::wstring pipeName, IArchiveEngine& engine)
-    : pipeName_(std::move(pipeName)), engine_(engine) {}
+    : pipeName_(std::move(pipeName)),
+      engine_(engine),
+      readEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      writeEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
 
 NamedPipeServer::~NamedPipeServer() {
     if (pipe_ != INVALID_HANDLE_VALUE) {
         CloseHandle(pipe_);
         pipe_ = INVALID_HANDLE_VALUE;
+    }
+    if (readEvent_) {
+        CloseHandle(readEvent_);
+        readEvent_ = nullptr;
+    }
+    if (writeEvent_) {
+        CloseHandle(writeEvent_);
+        writeEvent_ = nullptr;
     }
 }
 
@@ -179,33 +190,37 @@ bool NamedPipeServer::BuildCurrentUserDacl(PSECURITY_DESCRIPTOR* outSd, std::wst
                sddl.c_str(), SDDL_REVISION_1, outSd, nullptr) != FALSE;
 }
 
-bool NamedPipeServer::ReadFrame(HANDLE pipe, std::string& outUtf8) {
+bool NamedPipeServer::ReadFrame(HANDLE pipe, std::string& outUtf8, HANDLE evHandle) {
+    ScopedEvent localEv;
+    HANDLE ev = evHandle ? evHandle : localEv.handle;
     uint32_t len = 0;
-    if (!ReadExactOverlapped(pipe, &len, sizeof(len))) {
+    if (!ReadExactOverlapped(pipe, &len, sizeof(len), ev)) {
         return false;
     }
     if (len == 0 || len > kMaxFrameBytes) {
         return false;
     }
     outUtf8.resize(len);
-    return ReadExactOverlapped(pipe, outUtf8.data(), len);
+    return ReadExactOverlapped(pipe, outUtf8.data(), len, ev);
 }
 
-bool NamedPipeServer::WriteFrame(HANDLE pipe, const std::string& utf8) {
+bool NamedPipeServer::WriteFrame(HANDLE pipe, const std::string& utf8, HANDLE evHandle) {
     if (utf8.size() > kMaxFrameBytes) {
         return false;
     }
+    ScopedEvent localEv;
+    HANDLE ev = evHandle ? evHandle : localEv.handle;
     uint32_t len = static_cast<uint32_t>(utf8.size());
-    if (!WriteAllOverlapped(pipe, &len, sizeof(len))) {
+    if (!WriteAllOverlapped(pipe, &len, sizeof(len), ev)) {
         return false;
     }
-    return WriteAllOverlapped(pipe, utf8.data(), len);
+    return WriteAllOverlapped(pipe, utf8.data(), len, ev);
 }
 
 bool NamedPipeServer::SendJsonFrame(const std::string& jsonUtf8) {
     std::lock_guard<std::mutex> lock(writeMutex_);
     if (pipe_ == INVALID_HANDLE_VALUE) return false;
-    return WriteFrame(pipe_, jsonUtf8);
+    return WriteFrame(pipe_, jsonUtf8, writeEvent_);
 }
 
 int NamedPipeServer::Run() {
@@ -225,8 +240,8 @@ int NamedPipeServer::Run() {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         1,
-        64 * 1024,
-        64 * 1024,
+        256 * 1024,
+        256 * 1024,
         0,
         &sa);
     LocalFree(sd);
@@ -243,7 +258,7 @@ int NamedPipeServer::Run() {
 
     std::vector<std::thread> workers;
     std::string raw;
-    while (ReadFrame(pipe_, raw)) {
+    while (ReadFrame(pipe_, raw, readEvent_)) {
         std::string payload = std::move(raw);
         raw.clear();
         // Dispatch cancel synchronously so it interrupts active operations immediately.

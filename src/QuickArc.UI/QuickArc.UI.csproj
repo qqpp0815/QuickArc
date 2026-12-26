@@ -7,6 +7,7 @@
     <UseWPF>true</UseWPF>
     <PlatformTarget>x64</PlatformTarget>
     <AssemblyName>QuickArc</AssemblyName>
+    <ApplicationIcon>Assets\QuickArc.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

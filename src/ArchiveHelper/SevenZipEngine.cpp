@@ -4,10 +4,15 @@
 #include <shlwapi.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <iomanip>
+#include <mutex>
 #include <set>
 #include <sstream>
+#include <thread>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -22,9 +27,11 @@ protected:
     std::atomic<ULONG> ref_{1};
 };
 
-// Minimal COM read stream over Win32 HANDLE (supports large files > 4 GiB).
+// Buffered COM read stream over Win32 HANDLE (256 KB sequential read-ahead, > 4 GiB).
 class FileInStream final : public szabi::IInStream, public szabi::IStreamGetSize {
 public:
+    static constexpr size_t kBufSize = 256u * 1024u;
+
     explicit FileInStream(HANDLE h) : handle_(h) {}
     ~FileInStream() {
         if (handle_ != INVALID_HANDLE_VALUE) {
@@ -39,7 +46,7 @@ public:
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
             nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             return false;
@@ -72,18 +79,85 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Read(void* data, szabi::UInt32 size, szabi::UInt32* processedSize) override {
-        DWORD read = 0;
-        BOOL ok = ReadFile(handle_, data, size, &read, nullptr);
-        if (processedSize) *processedSize = read;
-        return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        if (processedSize) *processedSize = 0;
+        if (size == 0) return S_OK;
+
+        auto* dst = static_cast<BYTE*>(data);
+        size_t totalCopied = 0;
+
+        while (totalCopied < size) {
+            size_t avail = bufLen_ - bufPos_;
+            if (avail > 0) {
+                size_t take = std::min<size_t>(avail, size - totalCopied);
+                std::memcpy(dst + totalCopied, buf_.data() + bufPos_, take);
+                bufPos_ += take;
+                totalCopied += take;
+                continue;
+            }
+
+            size_t remaining = size - totalCopied;
+            if (remaining >= kBufSize) {
+                DWORD directRead = 0;
+                BOOL ok = ReadFile(handle_, dst + totalCopied, static_cast<DWORD>(remaining), &directRead, nullptr);
+                if (!ok) {
+                    if (totalCopied > 0) break;
+                    return HRESULT_FROM_WIN32(GetLastError());
+                }
+                filePos_ += directRead;
+                totalCopied += directRead;
+                break;
+            }
+
+            if (buf_.empty()) buf_.resize(kBufSize);
+            DWORD filled = 0;
+            BOOL ok = ReadFile(handle_, buf_.data(), static_cast<DWORD>(kBufSize), &filled, nullptr);
+            if (!ok) {
+                if (totalCopied > 0) break;
+                return HRESULT_FROM_WIN32(GetLastError());
+            }
+            bufPos_ = 0;
+            bufLen_ = filled;
+            filePos_ += filled;
+            if (filled == 0) break;
+        }
+
+        if (processedSize) *processedSize = static_cast<szabi::UInt32>(totalCopied);
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Seek(szabi::Int64 offset, szabi::UInt32 seekOrigin, szabi::UInt64* newPosition) override {
+        // Compute logical position from buffer window
+        int64_t logicalPos = filePos_ - static_cast<int64_t>(bufLen_ - bufPos_);
+        int64_t bufStart = filePos_ - static_cast<int64_t>(bufLen_);
+
+        if (seekOrigin == FILE_CURRENT && bufLen_ > 0) {
+            int64_t target = logicalPos + offset;
+            if (target >= bufStart && target <= filePos_) {
+                bufPos_ = static_cast<size_t>(target - bufStart);
+                if (newPosition) *newPosition = static_cast<szabi::UInt64>(target);
+                return S_OK;
+            }
+            LARGE_INTEGER dist{};
+            dist.QuadPart = target;
+            LARGE_INTEGER pos{};
+            if (!SetFilePointerEx(handle_, dist, &pos, FILE_BEGIN)) return HRESULT_FROM_WIN32(GetLastError());
+            bufPos_ = bufLen_ = 0;
+            filePos_ = pos.QuadPart;
+            if (newPosition) *newPosition = static_cast<szabi::UInt64>(pos.QuadPart);
+            return S_OK;
+        }
+        if (seekOrigin == FILE_BEGIN && bufLen_ > 0 && offset >= bufStart && offset <= filePos_) {
+            bufPos_ = static_cast<size_t>(offset - bufStart);
+            if (newPosition) *newPosition = static_cast<szabi::UInt64>(offset);
+            return S_OK;
+        }
+
         LARGE_INTEGER dist{};
         dist.QuadPart = offset;
         LARGE_INTEGER pos{};
-        BOOL ok = SetFilePointerEx(handle_, dist, &pos, seekOrigin);
-        if (!ok) return HRESULT_FROM_WIN32(GetLastError());
+        if (!SetFilePointerEx(handle_, dist, &pos, seekOrigin)) return HRESULT_FROM_WIN32(GetLastError());
+        bufPos_ = bufLen_ = 0;
+        filePos_ = pos.QuadPart;
         if (newPosition) *newPosition = static_cast<szabi::UInt64>(pos.QuadPart);
         return S_OK;
     }
@@ -99,15 +173,20 @@ public:
 private:
     std::atomic<ULONG> ref_{1};
     HANDLE handle_ = INVALID_HANDLE_VALUE;
+    std::vector<BYTE> buf_;
+    size_t bufPos_ = 0;
+    size_t bufLen_ = 0;
+    int64_t filePos_ = 0;
 };
 
+// Buffered COM write stream (512 KB write coalescing + preallocation + inline mtime).
 class FileOutStream final : public szabi::IOutStream {
 public:
+    static constexpr size_t kBufSize = 512u * 1024u;
+
     explicit FileOutStream(HANDLE h) : handle_(h) {}
     ~FileOutStream() {
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(handle_);
-        }
+        CloseNow();
     }
 
     static bool Create(const std::wstring& path, FileOutStream** outStream) {
@@ -126,8 +205,41 @@ public:
         return true;
     }
 
+    void Preallocate(uint64_t expectedSize) {
+        if (handle_ == INVALID_HANDLE_VALUE || expectedSize < 65536ull) return;
+        FILE_ALLOCATION_INFO info{};
+        info.AllocationSize.QuadPart = static_cast<LONGLONG>(expectedSize);
+        SetFileInformationByHandle(handle_, FileAllocationInfo, &info, sizeof(info));
+    }
+
+    void SetModifiedTime(const FILETIME& ft) {
+        if (ft.dwLowDateTime != 0 || ft.dwHighDateTime != 0) {
+            pendingMtime_ = ft;
+            hasMtime_ = true;
+        }
+    }
+
+    HRESULT FlushBuffer() {
+        if (used_ == 0 || handle_ == INVALID_HANDLE_VALUE) return S_OK;
+        size_t offset = 0;
+        while (offset < used_) {
+            DWORD written = 0;
+            BOOL ok = WriteFile(handle_, buf_.data() + offset, static_cast<DWORD>(used_ - offset), &written, nullptr);
+            if (!ok) return HRESULT_FROM_WIN32(GetLastError());
+            if (written == 0) return E_FAIL;
+            offset += written;
+        }
+        used_ = 0;
+        return S_OK;
+    }
+
     void CloseNow() {
         if (handle_ != INVALID_HANDLE_VALUE) {
+            FlushBuffer();
+            if (hasMtime_) {
+                SetFileTime(handle_, nullptr, nullptr, &pendingMtime_);
+                hasMtime_ = false;
+            }
             CloseHandle(handle_);
             handle_ = INVALID_HANDLE_VALUE;
         }
@@ -152,13 +264,33 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Write(const void* data, szabi::UInt32 size, szabi::UInt32* processedSize) override {
-        DWORD written = 0;
-        BOOL ok = WriteFile(handle_, data, size, &written, nullptr);
-        if (processedSize) *processedSize = written;
-        return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        if (processedSize) *processedSize = 0;
+        if (size == 0) return S_OK;
+
+        const auto* src = static_cast<const BYTE*>(data);
+        if (size >= kBufSize) {
+            HRESULT fhr = FlushBuffer();
+            if (FAILED(fhr)) return fhr;
+            DWORD written = 0;
+            BOOL ok = WriteFile(handle_, src, size, &written, nullptr);
+            if (processedSize) *processedSize = written;
+            return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        }
+
+        if (buf_.empty()) buf_.resize(kBufSize);
+        if (used_ + size > kBufSize) {
+            HRESULT fhr = FlushBuffer();
+            if (FAILED(fhr)) return fhr;
+        }
+        std::memcpy(buf_.data() + used_, src, size);
+        used_ += size;
+        if (processedSize) *processedSize = size;
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Seek(szabi::Int64 offset, szabi::UInt32 seekOrigin, szabi::UInt64* newPosition) override {
+        HRESULT fhr = FlushBuffer();
+        if (FAILED(fhr)) return fhr;
         LARGE_INTEGER dist{};
         dist.QuadPart = offset;
         LARGE_INTEGER pos{};
@@ -169,6 +301,8 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE SetSize(szabi::UInt64 newSize) override {
+        HRESULT fhr = FlushBuffer();
+        if (FAILED(fhr)) return fhr;
         LARGE_INTEGER cur{};
         LARGE_INTEGER zero{};
         if (!SetFilePointerEx(handle_, zero, &cur, FILE_CURRENT)) return HRESULT_FROM_WIN32(GetLastError());
@@ -184,6 +318,265 @@ public:
 private:
     std::atomic<ULONG> ref_{1};
     HANDLE handle_ = INVALID_HANDLE_VALUE;
+    std::vector<BYTE> buf_;
+    size_t used_ = 0;
+    FILETIME pendingMtime_{};
+    bool hasMtime_ = false;
+};
+
+// Bounded thread-safe 8 MB in-memory ring buffer for zero-temp-file tar.zst / tar.gz streaming.
+class MemoryPipe {
+public:
+    static constexpr size_t kCapacity = 8u * 1024u * 1024u;
+
+    explicit MemoryPipe(std::atomic_bool& cancelFlag)
+        : buf_(kCapacity), cancel_(cancelFlag) {}
+
+    bool Write(const void* data, size_t len, size_t& writtenOut) {
+        writtenOut = 0;
+        const auto* src = static_cast<const BYTE*>(data);
+        std::unique_lock<std::mutex> lock(mu_);
+        while (writtenOut < len) {
+            cvSpace_.wait(lock, [&]() {
+                return size_ < kCapacity || consumerClosed_ || failed_ || cancel_.load();
+            });
+            if (consumerClosed_ || failed_ || cancel_.load()) {
+                return false;
+            }
+            size_t avail = kCapacity - size_;
+            size_t chunk = std::min(avail, len - writtenOut);
+            size_t first = std::min(chunk, kCapacity - head_);
+            std::memcpy(buf_.data() + head_, src + writtenOut, first);
+            if (chunk > first) {
+                std::memcpy(buf_.data(), src + writtenOut + first, chunk - first);
+            }
+            head_ = (head_ + chunk) % kCapacity;
+            size_ += chunk;
+            writtenOut += chunk;
+            cvData_.notify_one();
+        }
+        return true;
+    }
+
+    size_t Read(void* data, size_t len, bool& okOut) {
+        okOut = true;
+        auto* dst = static_cast<BYTE*>(data);
+        std::unique_lock<std::mutex> lock(mu_);
+        cvData_.wait(lock, [&]() {
+            return size_ > 0 || eof_ || failed_ || cancel_.load();
+        });
+        if (cancel_.load()) {
+            okOut = false;
+            return 0;
+        }
+        if (size_ == 0) {
+            if (failed_) okOut = false;
+            return 0; // EOF or producer error
+        }
+        size_t chunk = std::min(size_, len);
+        size_t first = std::min(chunk, kCapacity - tail_);
+        std::memcpy(dst, buf_.data() + tail_, first);
+        if (chunk > first) {
+            std::memcpy(dst + first, buf_.data(), chunk - first);
+        }
+        tail_ = (tail_ + chunk) % kCapacity;
+        size_ -= chunk;
+        cvSpace_.notify_one();
+        return chunk;
+    }
+
+    void CloseWriter(bool failed) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (failed) failed_ = true;
+        eof_ = true;
+        cvData_.notify_all();
+        cvSpace_.notify_all();
+    }
+
+    void CloseReader(bool failed) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (failed) failed_ = true;
+        consumerClosed_ = true;
+        cvData_.notify_all();
+        cvSpace_.notify_all();
+    }
+
+    void WakeAll() {
+        cvData_.notify_all();
+        cvSpace_.notify_all();
+    }
+
+private:
+    std::vector<BYTE> buf_;
+    std::atomic_bool& cancel_;
+    std::mutex mu_;
+    std::condition_variable cvData_;
+    std::condition_variable cvSpace_;
+    size_t head_ = 0;
+    size_t tail_ = 0;
+    size_t size_ = 0;
+    bool eof_ = false;
+    bool consumerClosed_ = false;
+    bool failed_ = false;
+};
+
+class MemoryPipeOutStream final : public szabi::ISequentialOutStream {
+public:
+    explicit MemoryPipeOutStream(std::shared_ptr<MemoryPipe> pipe) : pipe_(std::move(pipe)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == szabi::IID_ISequentialOutStream) {
+            *ppv = static_cast<szabi::ISequentialOutStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Write(const void* data, szabi::UInt32 size, szabi::UInt32* processedSize) override {
+        size_t written = 0;
+        bool ok = pipe_->Write(data, size, written);
+        if (processedSize) *processedSize = static_cast<szabi::UInt32>(written);
+        return ok ? S_OK : E_ABORT;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    std::shared_ptr<MemoryPipe> pipe_;
+};
+
+class MemoryPipeInStream final : public szabi::ISequentialInStream {
+public:
+    explicit MemoryPipeInStream(std::shared_ptr<MemoryPipe> pipe) : pipe_(std::move(pipe)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == szabi::IID_ISequentialInStream) {
+            *ppv = static_cast<szabi::ISequentialInStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Read(void* data, szabi::UInt32 size, szabi::UInt32* processedSize) override {
+        bool ok = true;
+        size_t got = pipe_->Read(data, size, ok);
+        if (processedSize) *processedSize = static_cast<szabi::UInt32>(got);
+        return ok ? S_OK : E_ABORT;
+    }
+private:
+    std::atomic<ULONG> ref_{1};
+    std::shared_ptr<MemoryPipe> pipe_;
+};
+
+class PipeSingleItemUpdateCallback final : public szabi::IArchiveUpdateCallback {
+public:
+    PipeSingleItemUpdateCallback(
+        std::wstring innerName,
+        uint64_t approxTotalBytes,
+        std::shared_ptr<MemoryPipe> pipe,
+        ProgressCallback progress,
+        std::atomic_bool& cancelFlag)
+        : innerName_(std::move(innerName)),
+          approxTotalBytes_(approxTotalBytes),
+          pipe_(std::move(pipe)),
+          progress_(std::move(progress)),
+          cancelFlag_(cancelFlag) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == szabi::IID_IProgress || riid == szabi::IID_IArchiveUpdateCallback) {
+            *ppv = static_cast<szabi::IArchiveUpdateCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE SetTotal(szabi::UInt64 total) override {
+        if (total > 0) approxTotalBytes_ = total;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetCompleted(const szabi::UInt64* completeValue) override {
+        if (cancelFlag_.load()) { pipe_->WakeAll(); return E_ABORT; }
+        if (completeValue && progress_) {
+            auto now = std::chrono::steady_clock::now();
+            if (now - lastProgress_ >= std::chrono::milliseconds(80) || *completeValue >= approxTotalBytes_) {
+                lastProgress_ = now;
+                ProgressInfo info;
+                info.completedBytes = *completeValue;
+                info.totalBytes = approxTotalBytes_;
+                info.percent = approxTotalBytes_ > 0
+                    ? static_cast<int>(std::min<uint64_t>(99, (*completeValue * 100) / approxTotalBytes_))
+                    : 0;
+                info.currentFile = innerName_;
+                progress_(info);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetUpdateItemInfo(szabi::UInt32, szabi::Int32* newData, szabi::Int32* newProperties, szabi::UInt32* indexInArchive) override {
+        if (newData) *newData = 1;
+        if (newProperties) *newProperties = 1;
+        if (indexInArchive) *indexInArchive = static_cast<szabi::UInt32>(-1);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetProperty(szabi::UInt32, PROPID propID, PROPVARIANT* value) override {
+        PropVariantInit(value);
+        switch (propID) {
+            case szabi::PropID::kPath:
+                value->vt = VT_BSTR;
+                value->bstrVal = SysAllocString(innerName_.c_str());
+                break;
+            case szabi::PropID::kIsDir:
+                value->vt = VT_BOOL;
+                value->boolVal = VARIANT_FALSE;
+                break;
+            case szabi::PropID::kAttrib:
+                value->vt = VT_UI4;
+                value->ulVal = FILE_ATTRIBUTE_NORMAL;
+                break;
+            default:
+                break;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStream(szabi::UInt32, szabi::ISequentialInStream** inStream) override {
+        if (cancelFlag_.load()) return E_ABORT;
+        *inStream = new MemoryPipeInStream(pipe_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetOperationResult(szabi::Int32) override {
+        return cancelFlag_.load() ? E_ABORT : S_OK;
+    }
+
+private:
+    std::atomic<ULONG> ref_{1};
+    std::wstring innerName_;
+    uint64_t approxTotalBytes_ = 0;
+    std::shared_ptr<MemoryPipe> pipe_;
+    ProgressCallback progress_;
+    std::atomic_bool& cancelFlag_;
+    std::chrono::steady_clock::time_point lastProgress_{};
 };
 
 std::wstring GetPropString(szabi::IInArchive* arc, uint32_t idx, PROPID pid) {
@@ -424,6 +817,10 @@ std::wstring StripKnownArchiveExtensions(const std::wstring& filename) {
         }
     }
     fs::path p(filename);
+    std::wstring ext = PathSanitizer::ToLowerInvariant(p.extension().wstring());
+    if (ext == L".tgz" || ext == L".tbz2" || ext == L".txz" || ext == L".tzst") {
+        return p.stem().empty() ? filename : p.stem().wstring();
+    }
     std::wstring stem = p.stem().wstring();
     // Handle .part1.rar
     std::wstring stemLower = PathSanitizer::ToLowerInvariant(stem);
@@ -438,6 +835,50 @@ std::wstring StripKnownArchiveExtensions(const std::wstring& filename) {
         }
     }
     return stem.empty() ? filename : stem;
+}
+
+bool HasCompoundTarExtension(const std::wstring& filename) {
+    static const std::vector<std::wstring> kCompound = {
+        L".tar.gz", L".tar.bz2", L".tar.xz", L".tar.zst",
+        L".tgz", L".tbz2", L".txz", L".tzst"
+    };
+    std::wstring lower = PathSanitizer::ToLowerInvariant(filename);
+    for (const auto& ext : kCompound) {
+        if (lower.size() > ext.size() && lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring BuildCanonicalRootWithSep(const std::wstring& destRoot) {
+    std::wstring canon = PathSanitizer::CanonicalizeFullPath(destRoot);
+    while (canon.size() > 3 && (canon.back() == L'\\' || canon.back() == L'/')) {
+        canon.pop_back();
+    }
+    if (!canon.empty() && canon.back() != L'\\') {
+        canon.push_back(L'\\');
+    }
+    return canon;
+}
+
+uint32_t GetHardwareThreads() {
+    unsigned n = std::thread::hardware_concurrency();
+    return n > 0 ? static_cast<uint32_t>(n) : 4u;
+}
+
+void ApplyInArchiveThreadProperty(szabi::IInArchive* arc, uint32_t threads) {
+    szabi::ISetProperties* setProps = nullptr;
+    if (SUCCEEDED(arc->QueryInterface(szabi::IID_ISetProperties, reinterpret_cast<void**>(&setProps))) && setProps) {
+        const wchar_t* names[1] = { L"mt" };
+        PROPVARIANT vals[1]{};
+        PropVariantInit(&vals[0]);
+        vals[0].vt = VT_UI4;
+        vals[0].ulVal = threads;
+        setProps->SetProperties(names, vals, 1);
+        PropVariantClear(&vals[0]);
+        setProps->Release();
+    }
 }
 
 std::wstring MakeUniqueFilePath(const std::wstring& path) {
@@ -465,8 +906,9 @@ std::string ComputeSmartLayout(szabi::IInArchive* arc, uint32_t count) {
         bool isDir = GetPropBool(arc, i, szabi::PropID::kIsDir);
         auto norm = PathSanitizer::NormalizeSlashesToBackslash(raw);
         while (!norm.empty() && norm.front() == L'\\') norm.erase(norm.begin());
+        while (norm.size() >= 2 && norm[0] == L'.' && norm[1] == L'\\') norm.erase(0, 2);
         while (!norm.empty() && norm.back() == L'\\') norm.pop_back();
-        if (norm.empty()) continue;
+        if (norm.empty() || norm == L".") continue;
 
         validItems++;
         size_t sep = norm.find(L'\\');
@@ -498,10 +940,12 @@ public:
         bool inheritMotw,
         bool sandboxMode,
         ProgressCallback progress,
-        std::atomic_bool& cancelFlag)
+        std::atomic_bool& cancelFlag,
+        const std::wstring& motwSourceOverride = L"")
         : arc_(arc),
           archivePath_(std::move(archivePath)),
           destRoot_(std::move(destRoot)),
+          canonDestRootWithSep_(testOnly ? L"" : BuildCanonicalRootWithSep(destRoot_)),
           testOnly_(testOnly),
           conflictPolicy_(std::move(conflictPolicy)),
           inheritMotw_(inheritMotw),
@@ -511,6 +955,10 @@ public:
         if (password) {
             password_.assign(*password);
             hasPassword_ = true;
+        }
+        if (!testOnly_ && inheritMotw_ && !sandboxMode_) {
+            const std::wstring& src = motwSourceOverride.empty() ? archivePath_ : motwSourceOverride;
+            cachedMotw_ = MotwUtil::ReadMotw(src);
         }
     }
 
@@ -525,6 +973,7 @@ public:
     bool PasswordRequested() const noexcept { return passwordRequested_; }
     uint32_t ExtractedCount() const noexcept { return extractedCount_; }
     bool MotwApplied() const noexcept { return motwApplied_; }
+    std::wstring LastExtractedFile() const { return lastExtractedFile_; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -558,7 +1007,7 @@ public:
         if (cancelFlag_.load()) return E_ABORT;
         if (completeValue && progress_) {
             auto now = std::chrono::steady_clock::now();
-            if (now - lastProgress_ >= std::chrono::milliseconds(50) || *completeValue >= totalBytes_) {
+            if (now - lastProgress_ >= std::chrono::milliseconds(80) || *completeValue >= totalBytes_) {
                 lastProgress_ = now;
                 ProgressInfo info;
                 info.completedBytes = *completeValue;
@@ -594,7 +1043,9 @@ public:
             return E_ABORT;
         }
 
-        auto san = PathSanitizer::ResolveInsideDestination(destRoot_, rawPath);
+        auto san = testOnly_
+            ? PathSanitizer::ResolveInsideDestination(destRoot_, rawPath)
+            : PathSanitizer::ResolveInsideCanonicalDestination(canonDestRootWithSep_, rawPath);
         if (!san.ok()) {
             securityErrorCode_ = san.code;
             securityErrorMsg_ = "Blocked unsafe path '" + WideToUtf8(rawPath) + "': " + san.reason;
@@ -605,35 +1056,58 @@ public:
             return S_OK;
         }
 
+        // Skip harmless archive root marker ('.' / './' from bsdtar/GNU tar/Python tarfile).
+        if (san.normalizedRelative.empty()) {
+            return S_OK;
+        }
+
         bool isDir = GetPropBool(arc_, index, szabi::PropID::kIsDir);
         if (isDir) {
-            std::error_code ec;
-            fs::create_directories(san.resolvedFullPath, ec);
-            return ec ? E_FAIL : S_OK;
+            if (createdDirs_.insert(san.resolvedFullPath).second) {
+                std::error_code ec;
+                fs::create_directories(san.resolvedFullPath, ec);
+                if (ec) return E_FAIL;
+            }
+            return S_OK;
         }
 
         std::wstring target = san.resolvedFullPath;
-        if (fs::exists(target)) {
-            if (conflictPolicy_ == "skip") {
-                return S_OK;
-            }
-            if (conflictPolicy_ == "rename") {
-                target = MakeUniqueFilePath(target);
-            }
+        if (conflictPolicy_ == "skip" && fs::exists(target)) {
+            return S_OK;
+        }
+        if (conflictPolicy_ == "rename" && fs::exists(target)) {
+            target = MakeUniqueFilePath(target);
         }
 
-        std::error_code ec;
-        fs::create_directories(fs::path(target).parent_path(), ec);
-        if (ec) {
-            return E_FAIL;
+        std::wstring parentDir = fs::path(target).parent_path().wstring();
+        if (!parentDir.empty() && createdDirs_.insert(parentDir).second) {
+            std::error_code ec;
+            fs::create_directories(parentDir, ec);
+            if (ec) {
+                return E_FAIL;
+            }
         }
 
         FileOutStream* fsOut = nullptr;
         if (!FileOutStream::Create(target, &fsOut)) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
+
+        uint64_t expectedSize = GetPropUInt64(arc_, index, szabi::PropID::kSize);
+        if (expectedSize >= 65536ull) {
+            fsOut->Preallocate(expectedSize);
+        }
+
+        PROPVARIANT mtimeProp{};
+        PropVariantInit(&mtimeProp);
+        if (SUCCEEDED(arc_->GetProperty(index, szabi::PropID::kMTime, &mtimeProp)) && mtimeProp.vt == VT_FILETIME) {
+            fsOut->SetModifiedTime(mtimeProp.filetime);
+        }
+        PropVariantClear(&mtimeProp);
+
         currentStream_ = fsOut;
         currentTargetFile_ = target;
+        lastExtractedFile_ = target;
         *outStream = fsOut;
         fsOut->AddRef();
         return S_OK;
@@ -687,8 +1161,8 @@ private:
                 if (MotwUtil::WriteSandboxMotw(currentTargetFile_)) {
                     motwApplied_ = true;
                 }
-            } else if (inheritMotw_) {
-                if (MotwUtil::CopyMotw(archivePath_, currentTargetFile_)) {
+            } else if (inheritMotw_ && !cachedMotw_.empty()) {
+                if (MotwUtil::WriteRawMotw(currentTargetFile_, cachedMotw_)) {
                     motwApplied_ = true;
                 }
             }
@@ -700,17 +1174,21 @@ private:
     szabi::IInArchive* arc_ = nullptr;
     std::wstring archivePath_;
     std::wstring destRoot_;
+    std::wstring canonDestRootWithSep_;
     bool testOnly_ = false;
     std::string conflictPolicy_;
     SecureStringBuffer password_;
     bool hasPassword_ = false;
     bool inheritMotw_ = true;
     bool sandboxMode_ = false;
+    std::string cachedMotw_;
+    std::unordered_set<std::wstring> createdDirs_;
     ProgressCallback progress_;
     std::atomic_bool& cancelFlag_;
 
     FileOutStream* currentStream_ = nullptr;
     std::wstring currentTargetFile_;
+    std::wstring lastExtractedFile_;
     std::wstring currentRelPath_;
     uint64_t totalBytes_ = 0;
     std::chrono::steady_clock::time_point lastProgress_{};
@@ -827,7 +1305,7 @@ public:
         if (cancelFlag_.load()) return E_ABORT;
         if (completeValue && progress_) {
             auto now = std::chrono::steady_clock::now();
-            if (now - lastProgress_ >= std::chrono::milliseconds(50) || *completeValue >= totalBytes_) {
+            if (now - lastProgress_ >= std::chrono::milliseconds(80) || *completeValue >= totalBytes_) {
                 lastProgress_ = now;
                 ProgressInfo info;
                 info.completedBytes = *completeValue;
@@ -1291,7 +1769,135 @@ cleanup:
     return res;
 }
 
+namespace {
+
+void ApplyOutArchiveProperties(
+    szabi::IOutArchive* outArc,
+    const std::string& fmtLower,
+    const std::string& level,
+    bool encryptHeaders,
+    bool hasPassword,
+    uint32_t threads) {
+    szabi::ISetProperties* setProps = nullptr;
+    if (FAILED(outArc->QueryInterface(szabi::IID_ISetProperties, reinterpret_cast<void**>(&setProps))) || !setProps) {
+        return;
+    }
+
+    auto makeU32 = [](ULONG v) {
+        PROPVARIANT p{};
+        PropVariantInit(&p);
+        p.vt = VT_UI4;
+        p.ulVal = v;
+        return p;
+    };
+    auto makeBool = [](bool v) {
+        PROPVARIANT p{};
+        PropVariantInit(&p);
+        p.vt = VT_BOOL;
+        p.boolVal = v ? VARIANT_TRUE : VARIANT_FALSE;
+        return p;
+    };
+    auto makeStr = [](const wchar_t* s) {
+        PROPVARIANT p{};
+        PropVariantInit(&p);
+        p.vt = VT_BSTR;
+        p.bstrVal = SysAllocString(s);
+        return p;
+    };
+    auto clearAll = [](std::vector<PROPVARIANT>& vals) {
+        for (auto& v : vals) PropVariantClear(&v);
+        vals.clear();
+    };
+
+    if (fmtLower == "tar") {
+        // Single SetProperties call ONLY: a second call invokes Init() inside 7z.dll TarHandlerOut
+        // and resets m=pax back to GNU tar without UTF-8 PAX headers.
+        const wchar_t* nPax[1] = { L"m" };
+        PROPVARIANT vPax[1]{};
+        vPax[0] = makeStr(L"pax");
+        HRESULT paxHr = setProps->SetProperties(nPax, vPax, 1);
+        PropVariantClear(&vPax[0]);
+        if (FAILED(paxHr)) {
+            vPax[0] = makeStr(L"posix");
+            setProps->SetProperties(nPax, vPax, 1);
+            PropVariantClear(&vPax[0]);
+        }
+        setProps->Release();
+        return;
+    }
+
+    ULONG xLevel = 5;
+    if (level == "store") xLevel = 0;
+    else if (level == "fast") xLevel = 1;
+    else if (level == "ultra") xLevel = 9;
+
+    std::vector<const wchar_t*> names;
+    std::vector<PROPVARIANT> vals;
+
+    if (fmtLower == "zip") {
+        names.push_back(L"x");  vals.push_back(makeU32(xLevel));
+        names.push_back(L"mt"); vals.push_back(makeU32(threads));
+        names.push_back(L"mm"); vals.push_back(makeStr(L"Deflate"));
+        names.push_back(L"cu"); vals.push_back(makeBool(true)); // UTF-8 filenames for cross-platform interop
+    } else if (fmtLower == "7z") {
+        names.push_back(L"x");  vals.push_back(makeU32(xLevel));
+        names.push_back(L"mt"); vals.push_back(makeU32(threads));
+        if (level == "store") {
+            names.push_back(L"s"); vals.push_back(makeBool(false));
+        } else if (level == "fast") {
+            names.push_back(L"s"); vals.push_back(makeStr(L"64m"));
+        }
+        if (encryptHeaders && hasPassword) {
+            names.push_back(L"he"); vals.push_back(makeBool(true));
+        }
+    } else if (fmtLower == "zstd" || fmtLower == "zst") {
+        ULONG zLevel = 3;
+        if (level == "store" || level == "fast") zLevel = 1;
+        else if (level == "ultra") zLevel = 19;
+        names.push_back(L"x");  vals.push_back(makeU32(zLevel));
+        names.push_back(L"mt"); vals.push_back(makeU32(threads));
+    } else if (fmtLower == "xz" || fmtLower == "bzip2") {
+        ULONG cLevel = (xLevel == 0) ? 1 : xLevel;
+        names.push_back(L"x");  vals.push_back(makeU32(cLevel));
+        names.push_back(L"mt"); vals.push_back(makeU32(threads));
+    } else {
+        ULONG gLevel = (xLevel == 0) ? 1 : xLevel;
+        names.push_back(L"x"); vals.push_back(makeU32(gLevel));
+    }
+
+    HRESULT hr = setProps->SetProperties(names.data(), vals.data(), static_cast<szabi::UInt32>(names.size()));
+    clearAll(vals);
+
+    if (FAILED(hr)) {
+        // Safe fallback: apply only compression level (and header encryption for 7z).
+        names.clear();
+        ULONG fbLevel = (fmtLower == "zstd" || fmtLower == "zst")
+            ? ((level == "store" || level == "fast") ? 1u : (level == "ultra" ? 19u : 3u))
+            : ((fmtLower == "gzip" && xLevel == 0) ? 1u : xLevel);
+        names.push_back(L"x"); vals.push_back(makeU32(fbLevel));
+        if (encryptHeaders && fmtLower == "7z" && hasPassword) {
+            names.push_back(L"he"); vals.push_back(makeBool(true));
+        }
+        setProps->SetProperties(names.data(), vals.data(), static_cast<szabi::UInt32>(names.size()));
+        clearAll(vals);
+    }
+
+    setProps->Release();
+}
+
+} // namespace
+
 ExtractResult SevenZipEngine::Extract(const ExtractRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) {
+    return ExtractInternal(req, L"", L"", true, progress, cancelFlag);
+}
+
+ExtractResult SevenZipEngine::ExtractInternal(
+    const ExtractRequest& req,
+    const std::wstring& outerArchiveForMotw,
+    const std::wstring& suggestedFolderOverride,
+    bool allowCompoundUnwrap,
+    ProgressCallback progress,
+    std::atomic_bool& cancelFlag) {
     ExtractResult res;
     if (!IsLoaded()) {
         res.code = "ERR_ENGINE_CRASH";
@@ -1304,39 +1910,19 @@ ExtractResult SevenZipEngine::Extract(const ExtractRequest& req, ProgressCallbac
         return res;
     }
 
-    ProbeResult probe = Probe(req.archivePath);
-    if (!probe.ok) {
-        res.code = probe.code;
-        res.errorMessage = probe.errorMessage;
-        return res;
-    }
-
-    std::wstring resolvedDest = req.destDir;
-    if (req.mode == "to_folder" || (req.mode == "smart" && probe.smartLayout == "multi_root")) {
-        resolvedDest = (fs::path(req.destDir) / probe.suggestedFolderName).wstring();
-    }
-    std::error_code ec;
-    fs::create_directories(resolvedDest, ec);
-    if (ec) {
-        res.code = "ERR_FILE_LOCKED";
-        res.errorMessage = "Cannot create destination directory.";
-        return res;
-    }
-
-    const FormatDescriptor* fmt = FindFormatByName(probe.format);
-    if (!fmt) {
-        res.code = "ERR_FORMAT_UNSUPPORTED";
-        res.errorMessage = "Format handler unavailable.";
-        return res;
-    }
-
+    // Single-open path: discover format + open archive + compute smart layout on the SAME handle.
     std::vector<std::optional<std::wstring>> attempts;
     attempts.push_back(std::nullopt);
     for (const auto& p : req.passwords) {
         if (!p.empty()) attempts.push_back(p.copy_wide());
     }
 
+    auto candidates = GetCandidateFormats(req.archivePath);
+    const uint32_t hwThreads = GetHardwareThreads();
     bool sawBadPwd = false;
+    bool openedAnyFormat = false;
+    std::wstring motwSrc = outerArchiveForMotw.empty() ? req.archivePath : outerArchiveForMotw;
+
     for (size_t ai = 0; ai < attempts.size(); ++ai) {
         if (cancelFlag.load()) {
             res.code = "ERR_CANCELLED";
@@ -1345,91 +1931,182 @@ ExtractResult SevenZipEngine::Extract(const ExtractRequest& req, ProgressCallbac
         }
         const std::wstring* pwdPtr = attempts[ai].has_value() ? &(*attempts[ai]) : nullptr;
 
-        szabi::IInArchive* arc = nullptr;
-        if (FAILED(createObject_(&fmt->classId, &szabi::IID_IInArchive, reinterpret_cast<void**>(&arc))) || !arc) {
-            res.code = "ERR_ENGINE_CRASH";
-            res.errorMessage = "Failed to instantiate archive handler.";
-            break;
-        }
-
-        FileInStream* stream = nullptr;
-        if (!FileInStream::Open(req.archivePath, &stream)) {
-            arc->Release();
-            res.code = "ERR_FILE_NOT_FOUND";
-            res.errorMessage = "Cannot open archive file.";
-            break;
-        }
-
-        auto* openCb = new OpenCallback(req.archivePath, pwdPtr);
-        szabi::UInt64 maxCheck = 4ull * 1024ull * 1024ull;
-        HRESULT openHr = arc->Open(stream, &maxCheck, openCb);
-        bool openAskedPwd = openCb->PasswordRequested();
-        openCb->Release();
-        stream->Release();
-
-        if (openHr != S_OK) {
-            arc->Release();
-            if (openAskedPwd) {
-                sawBadPwd = true;
+        for (const auto* fmt : candidates) {
+            szabi::IInArchive* arc = nullptr;
+            if (FAILED(createObject_(&fmt->classId, &szabi::IID_IInArchive, reinterpret_cast<void**>(&arc))) || !arc) {
                 continue;
             }
-            res.code = "ERR_ARCHIVE_CORRUPT";
-            res.errorMessage = "Failed to open archive.";
-            break;
-        }
+            FileInStream* stream = nullptr;
+            if (!FileInStream::Open(req.archivePath, &stream)) {
+                arc->Release();
+                res.code = "ERR_FILE_NOT_FOUND";
+                res.errorMessage = "Cannot open archive file.";
+                goto cleanup;
+            }
 
-        auto* extCb = new ExtractCallback(
-            arc, req.archivePath, resolvedDest, false, req.conflictPolicy,
-            pwdPtr, req.inheritMotw, req.sandboxMode, progress, cancelFlag);
+            auto* openCb = new OpenCallback(req.archivePath, pwdPtr);
+            szabi::UInt64 maxCheck = 4ull * 1024ull * 1024ull;
+            HRESULT openHr = arc->Open(stream, &maxCheck, openCb);
+            bool openAskedPwd = openCb->PasswordRequested();
+            openCb->Release();
+            stream->Release();
 
-        const szabi::UInt32* indicesPtr = req.entryIndices.empty() ? nullptr : req.entryIndices.data();
-        szabi::UInt32 numIndices = req.entryIndices.empty()
-            ? static_cast<szabi::UInt32>(-1)
-            : static_cast<szabi::UInt32>(req.entryIndices.size());
+            if (openHr != S_OK) {
+                arc->Release();
+                if (openAskedPwd) {
+                    sawBadPwd = true;
+                    openedAnyFormat = true;
+                    break; // Retry with next password candidate
+                }
+                continue; // Try next format candidate
+            }
 
-        HRESULT extHr = arc->Extract(indicesPtr, numIndices, 0, extCb);
-        std::string secCode = extCb->SecurityErrorCode();
-        std::string secMsg = extCb->SecurityErrorMessage();
-        bool wrongPwd = extCb->WrongPassword() || (extCb->PasswordRequested() && (extHr != S_OK || extCb->DataError()));
-        bool dataErr = extCb->DataError();
-        uint32_t count = extCb->ExtractedCount();
-        bool motw = extCb->MotwApplied();
-        extCb->Release();
-        arc->Close();
-        arc->Release();
+            openedAnyFormat = true;
+            ApplyInArchiveThreadProperty(arc, hwThreads);
 
-        if (!secCode.empty()) {
-            res.code = secCode;
-            res.errorMessage = secMsg;
-            break;
-        }
-        if (cancelFlag.load()) {
-            res.code = "ERR_CANCELLED";
-            res.errorMessage = "Operation cancelled.";
-            break;
-        }
-        if (extHr == S_OK && !dataErr && !wrongPwd) {
-            res.ok = true;
-            res.code = "OK";
-            res.extractedCount = count;
-            res.resolvedOutputDir = resolvedDest;
-            res.motwApplied = motw;
-            if (ai > 0) res.matchedPasswordIndex = static_cast<int>(ai - 1);
+            szabi::UInt32 numItems = 0;
+            arc->GetNumberOfItems(&numItems);
+
+            // Transparent compound-tar unwrap (.tar.zst, .tzst, .tar.gz, .tgz, .tar.bz2, .tbz2, .tar.xz, .txz)
+            std::string fmtLower = LowerAscii(fmt->name);
+            bool isOuterStreamFmt = (fmtLower == "zstd" || fmtLower == "gzip" || fmtLower == "bzip2" || fmtLower == "xz");
+            if (allowCompoundUnwrap && req.entryIndices.empty() && isOuterStreamFmt &&
+                numItems == 1 && HasCompoundTarExtension(req.archivePath)) {
+                fs::path tmpDir = fs::temp_directory_path() / L"QuickArcTarTmp";
+                std::error_code tec;
+                fs::create_directories(tmpDir, tec);
+                static std::atomic<uint64_t> tmpSeq{0};
+                std::wstring uniqueDir = (tmpDir / (std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++tmpSeq))).wstring();
+                fs::create_directories(uniqueDir, tec);
+
+                struct TempDirGuard {
+                    std::wstring dir;
+                    ~TempDirGuard() { std::error_code ec; fs::remove_all(dir, ec); }
+                } guard{ uniqueDir };
+
+                auto* outerCb = new ExtractCallback(
+                    arc, req.archivePath, uniqueDir, false, "overwrite",
+                    pwdPtr, false, false, progress, cancelFlag);
+                HRESULT extHr = arc->Extract(nullptr, static_cast<szabi::UInt32>(-1), 0, outerCb);
+                std::string secCode = outerCb->SecurityErrorCode();
+                std::string secMsg = outerCb->SecurityErrorMessage();
+                bool dataErr = outerCb->DataError();
+                std::wstring innerTarPath = outerCb->LastExtractedFile();
+                outerCb->Release();
+                arc->Close();
+                arc->Release();
+
+                if (!secCode.empty()) {
+                    res.code = secCode;
+                    res.errorMessage = secMsg;
+                    goto cleanup;
+                }
+                if (cancelFlag.load()) {
+                    res.code = "ERR_CANCELLED";
+                    res.errorMessage = "Operation cancelled.";
+                    goto cleanup;
+                }
+                if (extHr != S_OK || dataErr || innerTarPath.empty() || !fs::exists(innerTarPath)) {
+                    res.code = dataErr ? "ERR_ARCHIVE_CORRUPT" : "ERR_ENGINE_CRASH";
+                    res.errorMessage = "Failed to decompress outer stream of compound tar archive.";
+                    goto cleanup;
+                }
+
+                ExtractRequest innerReq;
+                innerReq.archivePath = innerTarPath;
+                innerReq.destDir = req.destDir;
+                innerReq.mode = req.mode;
+                innerReq.conflictPolicy = req.conflictPolicy;
+                innerReq.inheritMotw = req.inheritMotw;
+                innerReq.sandboxMode = req.sandboxMode;
+                std::wstring origFolder = PathSanitizer::MakeSafeFolderName(
+                    StripKnownArchiveExtensions(fs::path(req.archivePath).filename().wstring()));
+                res = ExtractInternal(innerReq, req.archivePath, origFolder, false, progress, cancelFlag);
+                goto cleanup;
+            }
+
+            std::wstring resolvedDest = req.destDir;
+            if (req.mode == "to_folder" || req.mode == "smart") {
+                std::string layout = ComputeSmartLayout(arc, numItems);
+                if (req.mode == "to_folder" || layout == "multi_root") {
+                    std::wstring folderName = !suggestedFolderOverride.empty()
+                        ? suggestedFolderOverride
+                        : PathSanitizer::MakeSafeFolderName(
+                            StripKnownArchiveExtensions(fs::path(req.archivePath).filename().wstring()));
+                    resolvedDest = (fs::path(req.destDir) / folderName).wstring();
+                }
+            }
+            std::error_code ec;
+            fs::create_directories(resolvedDest, ec);
+            if (ec) {
+                arc->Close();
+                arc->Release();
+                res.code = "ERR_FILE_LOCKED";
+                res.errorMessage = "Cannot create destination directory.";
+                goto cleanup;
+            }
+
+            auto* extCb = new ExtractCallback(
+                arc, req.archivePath, resolvedDest, false, req.conflictPolicy,
+                pwdPtr, req.inheritMotw, req.sandboxMode, progress, cancelFlag, motwSrc);
+
+            const szabi::UInt32* indicesPtr = req.entryIndices.empty() ? nullptr : req.entryIndices.data();
+            szabi::UInt32 numIndices = req.entryIndices.empty()
+                ? static_cast<szabi::UInt32>(-1)
+                : static_cast<szabi::UInt32>(req.entryIndices.size());
+
+            HRESULT extHr = arc->Extract(indicesPtr, numIndices, 0, extCb);
+            std::string secCode = extCb->SecurityErrorCode();
+            std::string secMsg = extCb->SecurityErrorMessage();
+            bool wrongPwd = extCb->WrongPassword() || (extCb->PasswordRequested() && (extHr != S_OK || extCb->DataError()));
+            bool dataErr = extCb->DataError();
+            uint32_t count = extCb->ExtractedCount();
+            bool motw = extCb->MotwApplied();
+            extCb->Release();
+            arc->Close();
+            arc->Release();
+
+            if (!secCode.empty()) {
+                res.code = secCode;
+                res.errorMessage = secMsg;
+                goto cleanup;
+            }
+            if (cancelFlag.load()) {
+                res.code = "ERR_CANCELLED";
+                res.errorMessage = "Operation cancelled.";
+                goto cleanup;
+            }
+            if (extHr == S_OK && !dataErr && !wrongPwd) {
+                res.ok = true;
+                res.code = "OK";
+                res.extractedCount = count;
+                res.resolvedOutputDir = resolvedDest;
+                res.motwApplied = motw;
+                if (ai > 0) res.matchedPasswordIndex = static_cast<int>(ai - 1);
+                goto cleanup;
+            }
+            if (wrongPwd) {
+                sawBadPwd = true;
+                break; // Try next password candidate
+            }
+            res.code = dataErr ? "ERR_ARCHIVE_CORRUPT" : "ERR_ENGINE_CRASH";
+            res.errorMessage = "Extraction failed.";
             goto cleanup;
         }
-        if (wrongPwd) {
-            sawBadPwd = true;
-            continue;
+        // Only lock to next candidate password if we saw a password error on a valid format.
+        if (!sawBadPwd && !openedAnyFormat) {
+            break;
         }
-        res.code = dataErr ? "ERR_ARCHIVE_CORRUPT" : "ERR_ENGINE_CRASH";
-        res.errorMessage = "Extraction failed.";
-        break;
+        sawBadPwd = true;
     }
 
     if (!res.ok && res.code == "OK") {
         if (sawBadPwd) {
             res.code = "ERR_BAD_PASSWORD";
             res.errorMessage = "Password required or incorrect.";
+        } else if (!openedAnyFormat) {
+            res.code = "ERR_FORMAT_UNSUPPORTED";
+            res.errorMessage = "Unsupported or corrupted archive format.";
         } else {
             res.code = "ERR_ENGINE_CRASH";
             res.errorMessage = "Extraction failed.";
@@ -1468,36 +2145,8 @@ CreateResult SevenZipEngine::CreateSingleStage(
         return res;
     }
 
-    // Configure compression level & header encryption via ISetProperties.
-    szabi::ISetProperties* setProps = nullptr;
-    if (SUCCEEDED(outArc->QueryInterface(szabi::IID_ISetProperties, reinterpret_cast<void**>(&setProps))) && setProps) {
-        std::vector<const wchar_t*> names;
-        std::vector<PROPVARIANT> vals;
-
-        int lvl = 5;
-        if (level == "fast") lvl = 1;
-        else if (level == "ultra") lvl = 9;
-        if (LowerAscii(fmt.name) != "tar") {
-            PROPVARIANT vx{};
-            PropVariantInit(&vx);
-            vx.vt = VT_UI4;
-            vx.ulVal = static_cast<ULONG>(lvl);
-            names.push_back(L"x");
-            vals.push_back(vx);
-        }
-        if (encryptHeaders && LowerAscii(fmt.name) == "7z" && !password.empty()) {
-            PROPVARIANT vhe{};
-            PropVariantInit(&vhe);
-            vhe.vt = VT_BOOL;
-            vhe.boolVal = VARIANT_TRUE;
-            names.push_back(L"he");
-            vals.push_back(vhe);
-        }
-        if (!names.empty()) {
-            setProps->SetProperties(names.data(), vals.data(), static_cast<szabi::UInt32>(names.size()));
-        }
-        setProps->Release();
-    }
+    std::string fmtLower = LowerAscii(fmt.name);
+    ApplyOutArchiveProperties(outArc, fmtLower, level, encryptHeaders, !password.empty(), GetHardwareThreads());
 
     std::error_code ec;
     auto parent = fs::path(outputPath).parent_path();
@@ -1539,6 +2188,290 @@ CreateResult SevenZipEngine::CreateSingleStage(
     return res;
 }
 
+namespace {
+
+bool WritePipeAll(MemoryPipe& pipe, const void* data, size_t len) {
+    size_t written = 0;
+    return pipe.Write(data, len, written) && written == len;
+}
+
+bool WriteZeroPad(MemoryPipe& pipe, uint64_t size) {
+    size_t rem = static_cast<size_t>(size % 512ull);
+    if (rem == 0) return true;
+    static constexpr char kZeros[512]{};
+    return WritePipeAll(pipe, kZeros, 512u - rem);
+}
+
+void FormatOctal(char* dst, size_t width, uint64_t val) {
+    if (width == 0) return;
+    dst[width - 1] = '\0';
+    for (size_t i = width - 1; i > 0; --i) {
+        dst[i - 1] = static_cast<char>('0' + (val & 7u));
+        val >>= 3;
+    }
+}
+
+void FillTarChecksum(char hdr[512]) {
+    std::memset(hdr + 148, ' ', 8);
+    unsigned int sum = 0;
+    for (size_t i = 0; i < 512; ++i) {
+        sum += static_cast<unsigned char>(hdr[i]);
+    }
+    char chk[8]{};
+    FormatOctal(chk, 7, sum);
+    chk[7] = ' ';
+    std::memcpy(hdr + 148, chk, 8);
+}
+
+std::string BuildPaxRecord(const std::string& key, const std::string& value) {
+    std::string kv = key + "=" + value + "\n";
+    size_t len = kv.size() + 2; // minimal digit + space
+    while (true) {
+        std::string lenStr = std::to_string(len);
+        size_t actual = lenStr.size() + 1 + kv.size();
+        if (actual == len) {
+            return lenStr + " " + kv;
+        }
+        len = actual;
+    }
+}
+
+uint64_t FileTimeToUnixSeconds(const FILETIME& ft) {
+    uint64_t ft100 = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    constexpr uint64_t kEpochDiff = 116444736000000000ull;
+    if (ft100 <= kEpochDiff) return 0;
+    return (ft100 - kEpochDiff) / 10000000ull;
+}
+
+std::string MakeAsciiUstarFallback(const std::string& utf8Path) {
+    std::string out;
+    out.reserve(std::min<size_t>(utf8Path.size(), 99u));
+    for (unsigned char c : utf8Path) {
+        if (out.size() >= 99) break;
+        out.push_back((c >= 0x20 && c < 0x80) ? static_cast<char>(c) : '_');
+    }
+    return out;
+}
+
+bool WritePaxTar(
+    const std::vector<InputItem>& items,
+    const std::function<bool(const void*, size_t)>& writeAll,
+    std::atomic_bool& cancelFlag) {
+    auto writeZeroPad = [&](uint64_t size) -> bool {
+        size_t rem = static_cast<size_t>(size % 512ull);
+        if (rem == 0) return true;
+        static constexpr char kZeros[512]{};
+        return writeAll(kZeros, 512u - rem);
+    };
+
+    std::vector<BYTE> readBuf(256u * 1024u);
+
+    for (const auto& it : items) {
+        if (cancelFlag.load()) return false;
+
+        std::wstring relSlash = it.relPath;
+        for (auto& ch : relSlash) {
+            if (ch == L'\\') ch = L'/';
+        }
+        std::string utf8Path = WideToUtf8(relSlash);
+        while (!utf8Path.empty() && utf8Path.front() == '/') utf8Path.erase(utf8Path.begin());
+        if (utf8Path.empty()) continue;
+        if (it.isDir && utf8Path.back() != '/') utf8Path.push_back('/');
+
+        bool hasNonAscii = false;
+        for (unsigned char c : utf8Path) {
+            if (c >= 0x80) { hasNonAscii = true; break; }
+        }
+        bool bigFile = (!it.isDir && it.size >= 077777777777ull);
+        bool needsPax = hasNonAscii || utf8Path.size() > 99 || bigFile;
+        uint64_t mtimeUnix = FileTimeToUnixSeconds(it.mtime);
+
+        if (needsPax) {
+            std::string paxBody = BuildPaxRecord("path", utf8Path);
+            if (bigFile) {
+                paxBody += BuildPaxRecord("size", std::to_string(it.size));
+            }
+            char paxHdr[512]{};
+            std::string paxName = "PaxHeader/" + MakeAsciiUstarFallback(
+                utf8Path.substr(utf8Path.find_last_of('/') == std::string::npos ? 0 : utf8Path.find_last_of('/') + 1));
+            if (paxName.size() > 99) paxName.resize(99);
+            std::memcpy(paxHdr, paxName.data(), paxName.size());
+            FormatOctal(paxHdr + 100, 8, 0644);
+            FormatOctal(paxHdr + 108, 8, 0);
+            FormatOctal(paxHdr + 116, 8, 0);
+            FormatOctal(paxHdr + 124, 12, paxBody.size());
+            FormatOctal(paxHdr + 136, 12, mtimeUnix);
+            paxHdr[156] = 'x'; // POSIX.1-2001 PAX extended header (UTF-8 by specification)
+            std::memcpy(paxHdr + 257, "ustar", 6);
+            std::memcpy(paxHdr + 263, "00", 2);
+            FillTarChecksum(paxHdr);
+
+            if (!writeAll(paxHdr, 512) ||
+                !writeAll(paxBody.data(), paxBody.size()) ||
+                !writeZeroPad(paxBody.size())) {
+                return false;
+            }
+        }
+
+        char hdr[512]{};
+        std::string ustarName = needsPax ? MakeAsciiUstarFallback(utf8Path) : utf8Path;
+        if (ustarName.size() > 99) ustarName.resize(99);
+        std::memcpy(hdr, ustarName.data(), ustarName.size());
+        FormatOctal(hdr + 100, 8, it.isDir ? 0755 : 0644);
+        FormatOctal(hdr + 108, 8, 0);
+        FormatOctal(hdr + 116, 8, 0);
+        FormatOctal(hdr + 124, 12, (it.isDir || bigFile) ? 0 : it.size);
+        FormatOctal(hdr + 136, 12, mtimeUnix);
+        hdr[156] = it.isDir ? '5' : '0';
+        std::memcpy(hdr + 257, "ustar", 6);
+        std::memcpy(hdr + 263, "00", 2);
+        FillTarChecksum(hdr);
+
+        if (!writeAll(hdr, 512)) return false;
+
+        if (!it.isDir && it.size > 0) {
+            HANDLE h = CreateFileW(
+                it.fullPath.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+
+            uint64_t remaining = it.size;
+            while (remaining > 0) {
+                if (cancelFlag.load()) { CloseHandle(h); return false; }
+                DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(readBuf.size(), remaining));
+                DWORD got = 0;
+                if (!ReadFile(h, readBuf.data(), toRead, &got, nullptr) || got == 0) {
+                    CloseHandle(h);
+                    return false;
+                }
+                if (!writeAll(readBuf.data(), got)) {
+                    CloseHandle(h);
+                    return false;
+                }
+                remaining -= got;
+            }
+            CloseHandle(h);
+            if (!writeZeroPad(it.size)) return false;
+        }
+    }
+
+    static constexpr char kEof[1024]{};
+    return writeAll(kEof, sizeof(kEof));
+}
+
+bool WritePaxTarToPipe(const std::vector<InputItem>& items, MemoryPipe& pipe, std::atomic_bool& cancelFlag) {
+    return WritePaxTar(items, [&](const void* data, size_t len) {
+        return WritePipeAll(pipe, data, len);
+    }, cancelFlag);
+}
+
+bool WritePaxTarToFile(const std::vector<InputItem>& items, const std::wstring& tarPath, std::atomic_bool& cancelFlag) {
+    FileOutStream* out = nullptr;
+    if (!FileOutStream::Create(tarPath, &out)) return false;
+    bool ok = WritePaxTar(items, [&](const void* data, size_t len) {
+        szabi::UInt32 written = 0;
+        return SUCCEEDED(out->Write(data, static_cast<szabi::UInt32>(len), &written)) && written == len;
+    }, cancelFlag);
+    out->CloseNow();
+    out->Release();
+    return ok;
+}
+
+} // namespace
+
+CreateResult SevenZipEngine::CreateTarCompoundStreaming(
+    const FormatDescriptor&,
+    const FormatDescriptor& compFmt,
+    const std::wstring& outputPath,
+    const std::vector<std::wstring>& inputPaths,
+    const std::string& level,
+    ProgressCallback progress,
+    std::atomic_bool& cancelFlag) {
+    CreateResult res;
+    std::vector<InputItem> items;
+    CollectInputItems(inputPaths, items);
+    if (items.empty()) {
+        res.code = "ERR_FILE_NOT_FOUND";
+        res.errorMessage = "No valid input files found.";
+        return res;
+    }
+
+    uint64_t totalBytes = 0;
+    for (const auto& it : items) totalBytes += it.size;
+    uint32_t entryCount = static_cast<uint32_t>(items.size());
+
+    std::error_code ec;
+    auto parent = fs::path(outputPath).parent_path();
+    if (!parent.empty()) fs::create_directories(parent, ec);
+
+    std::wstring innerTarName = StripKnownArchiveExtensions(fs::path(outputPath).filename().wstring()) + L".tar";
+    auto pipe = std::make_shared<MemoryPipe>(cancelFlag);
+    HRESULT tarHr = E_FAIL;
+
+    std::thread producer([&]() {
+        bool ok = WritePaxTarToPipe(items, *pipe, cancelFlag);
+        tarHr = ok ? S_OK : E_FAIL;
+        pipe->CloseWriter(!ok);
+    });
+
+    HRESULT compHr = E_FAIL;
+    szabi::IOutArchive* compArc = nullptr;
+    if (SUCCEEDED(createObject_(&compFmt.classId, &szabi::IID_IOutArchive, reinterpret_cast<void**>(&compArc))) && compArc) {
+        ApplyOutArchiveProperties(compArc, LowerAscii(compFmt.name), level, false, false, GetHardwareThreads());
+        FileOutStream* outStream = nullptr;
+        if (FileOutStream::Create(outputPath, &outStream)) {
+            auto* compCb = new PipeSingleItemUpdateCallback(innerTarName, totalBytes, pipe, progress, cancelFlag);
+            compHr = compArc->UpdateItems(outStream, 1, compCb);
+            compCb->Release();
+            outStream->CloseNow();
+            outStream->Release();
+        }
+        compArc->Release();
+    }
+    pipe->CloseReader(FAILED(compHr));
+    producer.join();
+
+    if (cancelFlag.load()) {
+        fs::remove(outputPath, ec);
+        res.code = "ERR_CANCELLED";
+        res.errorMessage = "Operation cancelled.";
+        return res;
+    }
+    if (FAILED(tarHr) || FAILED(compHr)) {
+        fs::remove(outputPath, ec);
+        // Fallback: write POSIX.1-2001 PAX UTF-8 tar to temp file, then compress with 7z.dll codec.
+        std::wstring tempTar = outputPath + L".quickarc_tmp.tar";
+        if (!WritePaxTarToFile(items, tempTar, cancelFlag)) {
+            fs::remove(tempTar, ec);
+            res.code = cancelFlag.load() ? "ERR_CANCELLED" : "ERR_ENGINE_CRASH";
+            res.errorMessage = "Failed to build POSIX PAX tar stream.";
+            return res;
+        }
+        SecureStringBuffer emptyPwd;
+        auto s2 = CreateSingleStage(compFmt, outputPath, { tempTar }, level, emptyPwd, false, progress, cancelFlag);
+        fs::remove(tempTar, ec);
+        s2.entryCount = entryCount;
+        return s2;
+    }
+
+    if (progress) {
+        ProgressInfo done{ totalBytes, totalBytes, 100, innerTarName };
+        progress(done);
+    }
+
+    res.ok = true;
+    res.code = "OK";
+    res.outputPath = outputPath;
+    res.entryCount = entryCount;
+    res.archiveBytes = fs::file_size(outputPath, ec);
+    return res;
+}
+
 CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) {
     CreateResult res;
     std::string fmtLower = LowerAscii(req.format);
@@ -1556,7 +2489,13 @@ CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback p
         return res;
     }
 
-    // Two-stage pipeline for tar.gz / tar.zst
+    // Smart guard: single-stream zst with directory or multiple inputs auto-routes to tar.zst streaming pipeline.
+    if ((fmtLower == "zst" || fmtLower == "zstd") &&
+        (req.inputPaths.size() > 1 || (!req.inputPaths.empty() && fs::is_directory(req.inputPaths[0])))) {
+        fmtLower = "tar.zst";
+    }
+
+    // Zero-temp-file streaming pipeline for tar.gz / tar.zst (with safe fallback)
     if (fmtLower == "tar.gz" || fmtLower == "tar.zst") {
         auto* tarFmt = FindFormatByName("tar");
         auto* compFmt = FindFormatByName(fmtLower == "tar.gz" ? "gzip" : "zstd");
@@ -1565,19 +2504,7 @@ CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback p
             res.errorMessage = "Required tar/codec handler unavailable in 7z.dll.";
             return res;
         }
-        std::wstring tempTar = req.outputPath + L".quickarc_tmp.tar";
-        SecureStringBuffer emptyPwd;
-        auto s1 = CreateSingleStage(*tarFmt, tempTar, req.inputPaths, "normal", emptyPwd, false, progress, cancelFlag);
-        if (!s1.ok) {
-            std::error_code ec;
-            fs::remove(tempTar, ec);
-            return s1;
-        }
-        auto s2 = CreateSingleStage(*compFmt, req.outputPath, { tempTar }, req.level, emptyPwd, false, progress, cancelFlag);
-        std::error_code ec;
-        fs::remove(tempTar, ec);
-        s2.entryCount = s1.entryCount;
-        return s2;
+        return CreateTarCompoundStreaming(*tarFmt, *compFmt, req.outputPath, req.inputPaths, req.level, progress, cancelFlag);
     }
 
     const FormatDescriptor* fmt = FindFormatByName(fmtLower);
@@ -1657,6 +2584,7 @@ TestResult SevenZipEngine::Test(
             break;
         }
 
+        ApplyInArchiveThreadProperty(arc, GetHardwareThreads());
         auto* extCb = new ExtractCallback(arc, archivePath, L"C:\\QuickArcTestPlaceholder", true, "skip", pwdPtr, false, false, progress, cancelFlag);
         HRESULT hr = arc->Extract(nullptr, static_cast<szabi::UInt32>(-1), 1, extCb);
         std::string secCode = extCb->SecurityErrorCode();

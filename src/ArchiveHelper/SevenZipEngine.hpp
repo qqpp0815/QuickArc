@@ -50,6 +50,23 @@ private:
         ProgressCallback progress,
         std::atomic_bool& cancelFlag);
 
+    CreateResult CreateTarCompoundStreaming(
+        const FormatDescriptor& tarFmt,
+        const FormatDescriptor& compFmt,
+        const std::wstring& outputPath,
+        const std::vector<std::wstring>& inputPaths,
+        const std::string& level,
+        ProgressCallback progress,
+        std::atomic_bool& cancelFlag);
+
+    ExtractResult ExtractInternal(
+        const ExtractRequest& req,
+        const std::wstring& outerArchiveForMotw,
+        const std::wstring& suggestedFolderOverride,
+        bool allowCompoundUnwrap,
+        ProgressCallback progress,
+        std::atomic_bool& cancelFlag);
+
     HMODULE module_ = nullptr;
     szabi::FnCreateObject createObject_ = nullptr;
     szabi::FnGetNumberOfFormats getNumberOfFormats_ = nullptr;

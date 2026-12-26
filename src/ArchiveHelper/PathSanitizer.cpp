@@ -166,8 +166,12 @@ SanitizeResult PathSanitizer::ValidateRelativeEntryPath(const std::wstring& rawE
     std::wstring normalized;
     for (size_t i = 0; i < segments.size(); ++i) {
         const auto& seg = segments[i];
-        if (seg == L".." || seg == L".") {
+        if (seg == L"..") {
             return Fail(PathSafetyStatus::TraversalSegment, "Entry path contains traversal segment.");
+        }
+        // Standard bsdtar/GNU tar/Python tarfile emit '.' or './foo/bar' root-relative prefixes.
+        if (seg == L".") {
+            continue;
         }
         if (seg.back() == L'.' || seg.back() == L' ') {
             return Fail(PathSafetyStatus::TrailingDotOrSpace, "Entry path segment ends with dot or space.");
@@ -175,25 +179,54 @@ SanitizeResult PathSanitizer::ValidateRelativeEntryPath(const std::wstring& rawE
         if (IsReservedDeviceName(seg)) {
             return Fail(PathSafetyStatus::ReservedDeviceName, "Entry path uses a Windows reserved device name.");
         }
-        if (i > 0) normalized.push_back(L'\\');
+        if (!normalized.empty()) normalized.push_back(L'\\');
         normalized += seg;
     }
 
     SanitizeResult ok;
     ok.status = PathSafetyStatus::Ok;
-    ok.normalizedRelative = std::move(normalized);
+    ok.normalizedRelative = std::move(normalized); // Empty means harmless root-directory marker '.' / './'
     ok.code = "OK";
     return ok;
 }
 
-SanitizeResult PathSanitizer::ResolveInsideDestination(
-    const std::wstring& destRoot,
+SanitizeResult PathSanitizer::ResolveInsideCanonicalDestination(
+    const std::wstring& canonicalDestRootWithSep,
     const std::wstring& rawEntryPath) {
     auto rel = ValidateRelativeEntryPath(rawEntryPath);
     if (!rel.ok()) {
         return rel;
     }
 
+    if (canonicalDestRootWithSep.empty()) {
+        return Fail(PathSafetyStatus::EscapesDestination, "Destination root cannot be canonicalized.");
+    }
+
+    if (rel.normalizedRelative.empty()) {
+        // Harmless archive root marker (e.g. '.' or './' from tar -C dir .)
+        std::wstring rootNoSep = canonicalDestRootWithSep;
+        while (rootNoSep.size() > 3 && rootNoSep.back() == L'\\') rootNoSep.pop_back();
+        rel.resolvedFullPath = std::move(rootNoSep);
+        return rel;
+    }
+
+    std::wstring joined = canonicalDestRootWithSep + rel.normalizedRelative;
+    std::wstring canonTarget = CanonicalizeFullPath(joined);
+    if (canonTarget.empty()) {
+        return Fail(PathSafetyStatus::EscapesDestination, "Resolved target path cannot be canonicalized.");
+    }
+
+    if (!StartsWithCaseInsensitive(canonTarget, canonicalDestRootWithSep)) {
+        return Fail(PathSafetyStatus::EscapesDestination, "Resolved path escapes destination directory.");
+    }
+
+    rel.resolvedFullPath = std::move(canonTarget);
+    return rel;
+}
+
+SanitizeResult PathSanitizer::ResolveInsideDestination(
+    const std::wstring& destRoot,
+    const std::wstring& rawEntryPath) {
     std::wstring canonRoot = CanonicalizeFullPath(destRoot);
     if (canonRoot.empty()) {
         return Fail(PathSafetyStatus::EscapesDestination, "Destination root cannot be canonicalized.");
@@ -204,19 +237,7 @@ SanitizeResult PathSanitizer::ResolveInsideDestination(
     if (!rootWithSep.empty() && rootWithSep.back() != L'\\') {
         rootWithSep.push_back(L'\\');
     }
-
-    std::wstring joined = rootWithSep + rel.normalizedRelative;
-    std::wstring canonTarget = CanonicalizeFullPath(joined);
-    if (canonTarget.empty()) {
-        return Fail(PathSafetyStatus::EscapesDestination, "Resolved target path cannot be canonicalized.");
-    }
-
-    if (!StartsWithCaseInsensitive(canonTarget, rootWithSep)) {
-        return Fail(PathSafetyStatus::EscapesDestination, "Resolved path escapes destination directory.");
-    }
-
-    rel.resolvedFullPath = std::move(canonTarget);
-    return rel;
+    return ResolveInsideCanonicalDestination(rootWithSep, rawEntryPath);
 }
 
 std::vector<CaseCollision> PathSanitizer::DetectCaseCollisions(

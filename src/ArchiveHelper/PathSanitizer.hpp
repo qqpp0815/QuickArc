@@ -41,6 +41,9 @@ public:
     // Validates and resolves an archive entry path strictly inside destRoot.
     static SanitizeResult ResolveInsideDestination(const std::wstring& destRoot, const std::wstring& rawEntryPath);
 
+    // Fast-path variant using a pre-canonicalized destRoot ending with backslash.
+    static SanitizeResult ResolveInsideCanonicalDestination(const std::wstring& canonicalDestRootWithSep, const std::wstring& rawEntryPath);
+
     // Returns true if segment (ignoring extension) matches CON/PRN/AUX/NUL/COM1..9/LPT1..9.
     static bool IsReservedDeviceName(const std::wstring& segment);
 

@@ -10,6 +10,9 @@ public:
     // Returns true if source had a Zone.Identifier and it was copied successfully.
     static bool CopyMotw(const std::wstring& sourceArchivePath, const std::wstring& targetFilePath);
 
+    // Writes raw Zone.Identifier content directly (avoids repeated reads of the source archive).
+    static bool WriteRawMotw(const std::wstring& targetFilePath, const std::string& rawMotwContent);
+
     // Writes standard Internet Zone MOTW (ZoneId=3) to targetFile.
     static bool WriteSandboxMotw(const std::wstring& targetFilePath);
 

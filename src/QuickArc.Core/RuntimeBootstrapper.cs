@@ -43,6 +43,11 @@ public static class RuntimeBootstrapper
 
                 var paths = ExtractFromStreams(present, baseDir);
                 TryRecordCurrentExePath();
+                string? currentExe = Environment.ProcessPath;
+                if (!string.IsNullOrEmpty(currentExe))
+                {
+                    ShellMenuRegistrar.SyncIfRegistered(paths.ShellExtDll, currentExe);
+                }
                 return paths;
             }
         }

@@ -32,9 +32,39 @@ public partial class CompressDialog : Window
     }
 
     public string CurrentOutputPath => OutputBox.Text;
+    public int FormatCount => FormatCombo.Items.Count;
 
     private string SelectedFormat => (FormatCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "zip";
     private string SelectedLevel => (LevelCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "normal";
+    private string SelectedZipEnc => (ZipEncCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "zipcrypto";
+
+    private uint SelectedThreadCount
+    {
+        get
+        {
+            string tag = (ThreadCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "0";
+            return tag switch
+            {
+                "half" => (uint)Math.Max(1, Environment.ProcessorCount / 2),
+                "2" => 2u,
+                _ => 0u
+            };
+        }
+    }
+
+    private ulong ComputeVolumeSizeBytes()
+    {
+        string tag = (VolumeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "0";
+        if (tag == "custom")
+        {
+            if (double.TryParse(CustomVolBox.Text.Trim(), out double mb) && mb > 0)
+                return (ulong)Math.Max(65536.0, mb * 1024.0 * 1024.0);
+            throw new InvalidOperationException("请输入有效的自定义分卷大小（正数，单位 MB）。");
+        }
+        return ulong.TryParse(tag, out ulong presetMb) && presetMb > 0
+            ? presetMb * 1024ul * 1024ul
+            : 0ul;
+    }
 
     private void ApplySavedPreferences()
     {
@@ -56,15 +86,22 @@ public partial class CompressDialog : Window
                 break;
             }
         }
+        foreach (ComboBoxItem item in ZipEncCombo.Items)
+        {
+            if (string.Equals(item.Tag?.ToString(), App.Settings.LastZipEncryption, StringComparison.OrdinalIgnoreCase))
+            {
+                ZipEncCombo.SelectedItem = item;
+                break;
+            }
+        }
+        SolidCheck.IsChecked = App.Settings.LastSolid;
     }
 
     private void EnsureValidMultiItemFormat()
     {
         bool multiOrDir = _inputs.Count > 1 || (_inputs.Count == 1 && Directory.Exists(_inputs[0]));
-        if (multiOrDir && SelectedFormat == "zst")
-        {
-            SelectFormat("tar.zst");
-        }
+        if (multiOrDir && SelectedFormat == "zst") SelectFormat("tar.zst");
+        else if (multiOrDir && SelectedFormat == "xz") SelectFormat("tar.xz");
     }
 
     private void SelectFormat(string fmt)
@@ -81,14 +118,16 @@ public partial class CompressDialog : Window
 
     private void UpdateFormatHint()
     {
-        if (FormatHintText is null || EncryptHeadersCheck is null) return;
+        if (FormatHintText is null || EncryptHeadersCheck is null || SolidCheck is null || ZipEncCombo is null) return;
         string fmt = SelectedFormat;
         string tag = (FormatCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "";
         bool multiOrDir = _inputs.Count > 1 || (_inputs.Count == 1 && Directory.Exists(_inputs[0]));
-        FormatHintText.Text = (fmt == "zst" && multiOrDir)
-            ? "多文件/目录将自动封装为 tar.zst 流式归档"
+        FormatHintText.Text = (fmt is "zst" or "xz") && multiOrDir
+            ? $"多文件/目录将自动封装为 tar.{fmt} 流式归档"
             : tag;
         EncryptHeadersCheck.IsEnabled = fmt == "7z";
+        SolidCheck.IsEnabled = fmt == "7z";
+        ZipEncCombo.IsEnabled = fmt == "zip";
         if (fmt != "7z") EncryptHeadersCheck.IsChecked = false;
     }
 
@@ -97,7 +136,7 @@ public partial class CompressDialog : Window
         if (_inputs.Count == 0)
         {
             TargetSummaryText.Text = "未选择文件";
-            TargetDetailText.Text = "点击右侧「+ 添加」选择要压缩的文件";
+            TargetDetailText.Text = "点击右侧「+ 文件」或「+ 文件夹」选择待压缩内容";
             return;
         }
         ulong totalBytes = 0;
@@ -144,6 +183,13 @@ public partial class CompressDialog : Window
         }
     }
 
+    private void VolumeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_initialized || CustomVolPanel is null) return;
+        string tag = (VolumeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "0";
+        CustomVolPanel.Visibility = tag == "custom" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private void AddFiles_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog { Multiselect = true, Title = "追加要压缩的文件" };
@@ -158,12 +204,30 @@ public partial class CompressDialog : Window
         OutputBox.Text = SmartExtractPlanner.SuggestArchiveOutputPath(_inputs, SelectedFormat);
     }
 
+    private void AddFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "追加要压缩的文件夹" };
+        if (dlg.ShowDialog() != true) return;
+        if (!_inputs.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
+            _inputs.Add(dlg.FolderName);
+        UpdateTargetSummary();
+        EnsureValidMultiItemFormat();
+        OutputBox.Text = SmartExtractPlanner.SuggestArchiveOutputPath(_inputs, SelectedFormat);
+    }
+
+    private void ClearTargets_Click(object sender, RoutedEventArgs e)
+    {
+        _inputs.Clear();
+        UpdateTargetSummary();
+        OutputBox.Text = "";
+    }
+
     private void Browse_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new SaveFileDialog
         {
             FileName = OutputBox.Text,
-            Filter = "压缩文件 (*.zip;*.7z;*.zst;*.tar.zst;*.tar.gz)|*.zip;*.7z;*.zst;*.tar.zst;*.tar.gz"
+            Filter = "压缩文件 (*.zip;*.7z;*.zst;*.tar.zst;*.tar.gz;*.tar.xz;*.tar.bz2;*.tar;*.xz;*.wim)|*.zip;*.7z;*.zst;*.tar.zst;*.tar.gz;*.tar.xz;*.tar.bz2;*.tar;*.xz;*.wim"
         };
         if (dlg.ShowDialog() == true)
         {
@@ -219,25 +283,43 @@ public partial class CompressDialog : Window
         }
         if (DangerFileGuard.IsReadOnlyFormat(outPath))
         {
-            MessageBox.Show("D1=A 合规约束：不支持创建 RAR 格式，请改用 zip / 7z / zst / tar.zst。", "只读格式", MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show("受 RAR 商业专利协议限制（D1=A），不支持创建 .rar 格式，请改用 zip / 7z / zst / tar.zst / tar.xz。", "只读格式", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        ulong volumeBytes;
+        try
+        {
+            volumeBytes = ComputeVolumeSizeBytes();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "分卷大小无效", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         string fmt = SelectedFormat;
         string lvl = SelectedLevel;
+        string zipEnc = SelectedZipEnc;
+        bool solid = SolidCheck.IsChecked == true;
+        uint threads = SelectedThreadCount;
+        bool verifyAfter = VerifyAfterCheck.IsChecked == true;
+        bool recycleAfter = RecycleSourceCheck.IsChecked == true;
         string rawPwd = _showPwd ? PwdVisibleBox.Text : PwdBox.Password;
         string? pwd = string.IsNullOrEmpty(rawPwd) ? null : rawPwd;
         bool encHeaders = EncryptHeadersCheck.IsChecked == true;
 
         App.Settings.LastCreateFormat = fmt;
         App.Settings.LastCreateLevel = lvl;
+        App.Settings.LastZipEncryption = zipEnc;
+        App.Settings.LastSolid = solid;
         App.Settings.Save();
 
         Hide();
         var prog = new ProgressWindow();
         prog.Show();
         WindowHelper.BringToFront(prog);
-        await prog.RunCreateAsync(fmt, outPath, _inputs, lvl, pwd, encHeaders);
+        await prog.RunCreateAsync(fmt, outPath, _inputs, lvl, pwd, encHeaders, volumeBytes, zipEnc, solid, threads, verifyAfter, recycleAfter);
         Close();
     }
 }

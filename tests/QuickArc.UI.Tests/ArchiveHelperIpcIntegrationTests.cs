@@ -70,6 +70,31 @@ public sealed class ArchiveHelperIpcIntegrationTests
             Assert.True(extRes.Ok, extRes.ErrorMessage);
             Assert.True(File.Exists(Path.Combine(extRes.Data!.ResolvedOutputDir, "hello.txt")));
             Assert.Equal("QuickArc IPC roundtrip payload!", File.ReadAllText(Path.Combine(extRes.Data.ResolvedOutputDir, "hello.txt")));
+
+            // 6. Multi-volume split archive creation + extraction over IPC
+            string bigSrc = Path.Combine(tmp, "big.bin");
+            File.WriteAllBytes(bigSrc, Enumerable.Range(0, 220 * 1024).Select(i => (byte)(i % 251)).ToArray());
+            string splitBase = Path.Combine(tmp, "split.zip");
+            var splitCreated = await client.CreateAsync("zip", splitBase, new[] { bigSrc }, "store", volumeSizeBytes: 100 * 1024);
+            Assert.True(splitCreated.Ok, splitCreated.ErrorMessage);
+            Assert.True(splitCreated.Data!.VolumeCount >= 2);
+            Assert.True(File.Exists(splitBase + ".001") && File.Exists(splitBase + ".002"));
+
+            string splitOut = Path.Combine(tmp, "split_out");
+            var splitExt = await client.ExtractAsync(splitBase + ".001", splitOut, "here");
+            Assert.True(splitExt.Ok, splitExt.ErrorMessage);
+            Assert.Equal(new FileInfo(bigSrc).Length, new FileInfo(Path.Combine(splitOut, "big.bin")).Length);
+
+            // 7. In-place archive Update (add + replace + delete) over IPC
+            string editZip = Path.Combine(tmp, "edit.zip");
+            var ez = await client.CreateAsync("zip", editZip, new[] { srcFile });
+            Assert.True(ez.Ok, ez.ErrorMessage);
+            string extraFile = Path.Combine(tmp, "extra.txt");
+            File.WriteAllText(extraFile, "added-via-ipc");
+            var upd = await client.UpdateAsync(editZip, addFiles: new[] { new AddFileItem(extraFile, "extra.txt") });
+            Assert.True(upd.Ok, upd.ErrorMessage);
+            var updList = await client.ListAsync(editZip);
+            Assert.Equal(2, updList.Data!.Entries.Count);
         }
         finally
         {

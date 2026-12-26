@@ -6,4 +6,4 @@
 - [x] **T3｜`ShellExt`（C++20 双轨 COM）**：`ShellExtCore` + 经典 `IContextMenu` + Win11 `IExplorerCommand` + `SparsePackage` 清单 + `register-shell.ps1` + `ShellExt.Tests` + 零 CLR 校验。
 - [x] **T4｜`QuickArc.Core` & `QuickArc.UI`（WPF / .NET 8）**：命名管道客户端、智能解压规划、DPAPI 密码本、危险扩展名门禁、零弹窗进度器、极简 4 项压缩框、WinRAR 主窗口、OLE 异步拖出、xUnit 单测与真实 IPC 集成测试。
 - [x] **T5｜一键构建与端到端验收**：`scripts/build-all.ps1` + `scripts/verify-mvp.ps1` 全部 PASS，产物归集 `dist/QuickArc/`，更新 `PROGRESS_BOARD.md`。
-- [ ] **T6｜v2 二期（MVP 验收后按需启动）**：可写单卷包按 `entryIndex` 沙箱预览回写（固实 7z 空间预检 + `.bak` 回滚）、分卷创建预设、RAR5 异常样本 `UnRAR.dll` 降级槽。
+- [x] **T6｜v2 二期（已落地）**：可写单卷包按 `entryIndex` 沙箱预览写回（固实 7z 空间预检 + `.bak` 原子回滚 + MOTW 保留）、包内增删改、分卷创建/读取（`.001/.002`）、10 种可写格式（`zip/7z/zst/tar.zst/tar.gz/tar.xz/tar.bz2/tar/xz/wim`）、AES-256 ZIP、固实开关、线程数、完整性校验、移入回收站、提取选中与 6 色分色压缩包图标关联。

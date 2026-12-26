@@ -314,6 +314,7 @@ void NamedPipeServer::HandleRequest(const std::string& rawJson) {
     else if (method == "list") resp = HandleList(reqId, paramsStr);
     else if (method == "extract") resp = HandleExtract(reqId, paramsStr);
     else if (method == "create") resp = HandleCreate(reqId, paramsStr);
+    else if (method == "update") resp = HandleUpdate(reqId, paramsStr);
     else if (method == "test") resp = HandleTest(reqId, paramsStr);
     else if (method == "cancel") resp = HandleCancel(reqId, paramsStr);
     else resp = MakeError(reqId, "ERR_METHOD_UNKNOWN", "Unknown method: " + method);
@@ -441,6 +442,9 @@ std::string NamedPipeServer::HandleCreate(const std::string& reqId, const std::s
     req.outputPath = Utf8ToWide(params.value("outputPath", ""));
     req.level = params.value("level", "normal");
     req.encryptHeaders = params.value("encryptHeaders", false);
+    req.zipEncryption = params.value("zipEncryption", "zipcrypto");
+    req.solid = params.value("solid", true);
+    req.threadCount = params.value("threadCount", 0u);
     req.volumeSizeBytes = params.value("volumeSizeBytes", 0ull);
     if (params.contains("inputPaths") && params["inputPaths"].is_array()) {
         for (const auto& item : params["inputPaths"]) {
@@ -480,7 +484,70 @@ std::string NamedPipeServer::HandleCreate(const std::string& reqId, const std::s
     return MakeOk(reqId, {
         {"outputPath", WideToUtf8(r.outputPath)},
         {"archiveBytes", r.archiveBytes},
-        {"entryCount", r.entryCount}
+        {"entryCount", r.entryCount},
+        {"volumeCount", r.volumeCount}
+    });
+}
+
+std::string NamedPipeServer::HandleUpdate(const std::string& reqId, const std::string& paramsJson) {
+    auto params = json::parse(paramsJson);
+    UpdateRequest req;
+    req.archivePath = Utf8ToWide(params.value("archivePath", ""));
+    req.level = params.value("level", "normal");
+    if (params.contains("addFiles") && params["addFiles"].is_array()) {
+        for (const auto& item : params["addFiles"]) {
+            if (item.is_object()) {
+                AddFileSpec spec;
+                spec.diskPath = Utf8ToWide(item.value("diskPath", ""));
+                spec.archiveRelPath = Utf8ToWide(item.value("archiveRelPath", ""));
+                if (!spec.diskPath.empty()) req.addFiles.push_back(std::move(spec));
+            }
+        }
+    }
+    if (params.contains("deleteIndices") && params["deleteIndices"].is_array()) {
+        for (const auto& idx : params["deleteIndices"]) {
+            if (idx.is_number_unsigned()) req.deleteIndices.push_back(idx.get<uint32_t>());
+        }
+    }
+    if (params.contains("replaceEntries") && params["replaceEntries"].is_array()) {
+        for (const auto& item : params["replaceEntries"]) {
+            if (item.is_object() && item.contains("entryIndex") && item["entryIndex"].is_number_unsigned()) {
+                ReplaceEntrySpec spec;
+                spec.entryIndex = item["entryIndex"].get<uint32_t>();
+                spec.diskPath = Utf8ToWide(item.value("diskPath", ""));
+                if (!spec.diskPath.empty()) req.replaceEntries.push_back(std::move(spec));
+            }
+        }
+    }
+    ExtractPasswords(params, req.passwords);
+
+    auto cancelFlag = std::make_shared<std::atomic_bool>(false);
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        activeCancels_[reqId] = cancelFlag;
+    }
+    auto cb = [this, &reqId](const ProgressInfo& info) {
+        json evt = {
+            {"requestId", reqId},
+            {"event", "progress"},
+            {"data", {
+                {"completedBytes", info.completedBytes},
+                {"totalBytes", info.totalBytes},
+                {"percent", info.percent},
+                {"currentFile", WideToUtf8(info.currentFile)}
+            }}
+        };
+        SendJsonFrame(evt.dump());
+    };
+    auto r = engine_.Update(req, cb, *cancelFlag);
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        activeCancels_.erase(reqId);
+    }
+    if (!r.ok) return MakeError(reqId, r.code, r.errorMessage);
+    return MakeOk(reqId, {
+        {"entryCount", r.entryCount},
+        {"archiveBytes", r.archiveBytes}
     });
 }
 

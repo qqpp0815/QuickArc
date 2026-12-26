@@ -32,6 +32,7 @@ public:
     ListResult List(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords) override;
     ExtractResult Extract(const ExtractRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
     CreateResult Create(const CreateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
+    UpdateResult Update(const UpdateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
     TestResult Test(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
 
 private:
@@ -47,6 +48,10 @@ private:
         const std::string& level,
         const SecureStringBuffer& password,
         bool encryptHeaders,
+        const std::string& zipEncryption,
+        bool solid,
+        uint32_t threadCount,
+        uint64_t volumeSizeBytes,
         ProgressCallback progress,
         std::atomic_bool& cancelFlag);
 
@@ -56,6 +61,8 @@ private:
         const std::wstring& outputPath,
         const std::vector<std::wstring>& inputPaths,
         const std::string& level,
+        uint32_t threadCount,
+        uint64_t volumeSizeBytes,
         ProgressCallback progress,
         std::atomic_bool& cancelFlag);
 

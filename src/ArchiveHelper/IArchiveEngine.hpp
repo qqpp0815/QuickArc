@@ -80,12 +80,15 @@ struct ExtractResult {
 };
 
 struct CreateRequest {
-    std::string format = "zip"; // zip | 7z | zst | tar | tar.gz | tar.zst
+    std::string format = "zip"; // zip | 7z | zst | tar | tar.gz | tar.zst | tar.xz | tar.bz2 | xz | wim
     std::wstring outputPath;
     std::vector<std::wstring> inputPaths;
-    std::string level = "normal"; // fast | normal | ultra
+    std::string level = "normal"; // store | fast | normal | ultra
     SecureStringBuffer password;
     bool encryptHeaders = false;
+    std::string zipEncryption = "zipcrypto"; // zipcrypto | aes256
+    bool solid = true;
+    uint32_t threadCount = 0; // 0 = auto hardware threads
     uint64_t volumeSizeBytes = 0;
 };
 
@@ -96,6 +99,34 @@ struct CreateResult {
     std::wstring outputPath;
     uint64_t archiveBytes = 0;
     uint32_t entryCount = 0;
+    uint32_t volumeCount = 1;
+};
+
+struct AddFileSpec {
+    std::wstring diskPath;
+    std::wstring archiveRelPath;
+};
+
+struct ReplaceEntrySpec {
+    uint32_t entryIndex = 0;
+    std::wstring diskPath;
+};
+
+struct UpdateRequest {
+    std::wstring archivePath;
+    std::vector<AddFileSpec> addFiles;
+    std::vector<uint32_t> deleteIndices;
+    std::vector<ReplaceEntrySpec> replaceEntries;
+    std::vector<SecureStringBuffer> passwords;
+    std::string level = "normal";
+};
+
+struct UpdateResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    uint32_t entryCount = 0;
+    uint64_t archiveBytes = 0;
 };
 
 struct TestResult {
@@ -116,6 +147,7 @@ public:
     virtual ListResult List(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords) = 0;
     virtual ExtractResult Extract(const ExtractRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
     virtual CreateResult Create(const CreateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
+    virtual UpdateResult Update(const UpdateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
     virtual TestResult Test(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
 };
 

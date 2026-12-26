@@ -71,6 +71,21 @@ public sealed class CreateData
     [JsonPropertyName("outputPath")] public string OutputPath { get; set; } = "";
     [JsonPropertyName("archiveBytes")] public ulong ArchiveBytes { get; set; }
     [JsonPropertyName("entryCount")] public uint EntryCount { get; set; }
+    [JsonPropertyName("volumeCount")] public uint VolumeCount { get; set; } = 1;
+}
+
+public sealed record AddFileItem(
+    [property: JsonPropertyName("diskPath")] string DiskPath,
+    [property: JsonPropertyName("archiveRelPath")] string ArchiveRelPath);
+
+public sealed record ReplaceEntryItem(
+    [property: JsonPropertyName("entryIndex")] uint EntryIndex,
+    [property: JsonPropertyName("diskPath")] string DiskPath);
+
+public sealed class UpdateData
+{
+    [JsonPropertyName("entryCount")] public uint EntryCount { get; set; }
+    [JsonPropertyName("archiveBytes")] public ulong ArchiveBytes { get; set; }
 }
 
 public sealed class TestData

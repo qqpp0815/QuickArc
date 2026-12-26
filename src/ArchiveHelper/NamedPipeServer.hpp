@@ -41,6 +41,7 @@ private:
     std::string HandleList(const std::string& reqId, const std::string& paramsJson);
     std::string HandleExtract(const std::string& reqId, const std::string& paramsJson);
     std::string HandleCreate(const std::string& reqId, const std::string& paramsJson);
+    std::string HandleUpdate(const std::string& reqId, const std::string& paramsJson);
     std::string HandleTest(const std::string& reqId, const std::string& paramsJson);
     std::string HandleCancel(const std::string& reqId, const std::string& paramsJson);
 

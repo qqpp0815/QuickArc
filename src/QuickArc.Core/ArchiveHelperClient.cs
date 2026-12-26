@@ -99,7 +99,11 @@ public sealed class ArchiveHelperClient : IAsyncDisposable
         string? password = null,
         bool encryptHeaders = false,
         IProgress<ArchiveProgressEvent>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        ulong volumeSizeBytes = 0,
+        string zipEncryption = "zipcrypto",
+        bool solid = true,
+        uint threadCount = 0)
         => SendAsync<CreateData>("create", new
         {
             format,
@@ -107,7 +111,30 @@ public sealed class ArchiveHelperClient : IAsyncDisposable
             inputPaths,
             level,
             password = password ?? "",
-            encryptHeaders
+            encryptHeaders,
+            volumeSizeBytes,
+            zipEncryption,
+            solid,
+            threadCount
+        }, progress, ct);
+
+    public Task<IpcResult<UpdateData>> UpdateAsync(
+        string archivePath,
+        IReadOnlyList<AddFileItem>? addFiles = null,
+        IReadOnlyList<uint>? deleteIndices = null,
+        IReadOnlyList<ReplaceEntryItem>? replaceEntries = null,
+        IEnumerable<string>? passwordCandidates = null,
+        string level = "normal",
+        IProgress<ArchiveProgressEvent>? progress = null,
+        CancellationToken ct = default)
+        => SendAsync<UpdateData>("update", new
+        {
+            archivePath,
+            addFiles = addFiles ?? Array.Empty<AddFileItem>(),
+            deleteIndices = deleteIndices ?? Array.Empty<uint>(),
+            replaceEntries = replaceEntries ?? Array.Empty<ReplaceEntryItem>(),
+            passwordCandidates = passwordCandidates?.ToList() ?? new List<string>(),
+            level
         }, progress, ct);
 
     public Task<IpcResult<TestData>> TestAsync(

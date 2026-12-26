@@ -358,6 +358,117 @@ static void TestEngineEndToEnd() {
     CHECK(motwRes.ok && motwRes.motwApplied, "MOTW inherited on extract");
     CHECK(MotwUtil::ReadMotw((tmp / "out_motw" / "single.txt").wstring()).find("ZoneId=3") != std::string::npos, "ZoneId=3 present on extracted file");
 
+    // 9. Multi-volume split archive creation + extraction (.7z.001/.002 and .zip.001/.002)
+    fs::path bigFile = tmp / "big_data.bin";
+    {
+        std::ofstream bf(bigFile, std::ios::binary);
+        // Deterministic pseudo-random (incompressible) bytes so split volume always spans multiple volumes.
+        uint32_t state = 0x9E3779B9u;
+        std::string buf(240 * 1024, '\0');
+        for (size_t i = 0; i < buf.size(); ++i) {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            buf[i] = static_cast<char>(state & 0xFFu);
+        }
+        bf.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    }
+    CreateRequest split7z;
+    split7z.format = "7z";
+    split7z.level = "store";
+    split7z.solid = false;
+    split7z.volumeSizeBytes = 100 * 1024;
+    split7z.outputPath = (tmp / "split7z.7z").wstring();
+    split7z.inputPaths = { bigFile.wstring() };
+    auto s7Res = engine.Create(split7z, nullptr, cancel);
+    CHECK(s7Res.ok && s7Res.volumeCount >= 2, "Create multi-volume 7z (.001/.002)");
+    CHECK(fs::exists(tmp / "split7z.7z.001") && fs::exists(tmp / "split7z.7z.002"), "Split 7z files exist");
+    ExtractRequest s7Ext;
+    s7Ext.archivePath = (tmp / "split7z.7z.001").wstring();
+    s7Ext.destDir = (tmp / "out_split7z").wstring();
+    s7Ext.mode = "here";
+    auto s7eRes = engine.Extract(s7Ext, nullptr, cancel);
+    CHECK(s7eRes.ok && fs::file_size(tmp / "out_split7z" / "big_data.bin") == fs::file_size(bigFile), "Extract multi-volume 7z matches size");
+
+    CreateRequest splitZip;
+    splitZip.format = "zip";
+    splitZip.level = "store";
+    splitZip.volumeSizeBytes = 100 * 1024;
+    splitZip.outputPath = (tmp / "splitzip.zip").wstring();
+    splitZip.inputPaths = { bigFile.wstring() };
+    auto szRes = engine.Create(splitZip, nullptr, cancel);
+    CHECK(szRes.ok && szRes.volumeCount >= 2, "Create multi-volume zip (.001/.002)");
+    ExtractRequest szExt;
+    szExt.archivePath = (tmp / "splitzip.zip.001").wstring();
+    szExt.destDir = (tmp / "out_splitzip").wstring();
+    szExt.mode = "here";
+    auto szeRes = engine.Extract(szExt, nullptr, cancel);
+    CHECK(szeRes.ok && fs::file_size(tmp / "out_splitzip" / "big_data.bin") == fs::file_size(bigFile), "Extract multi-volume zip matches size");
+
+    // 10. New writable formats (tar.xz, tar.bz2, tar, wim, zip AES-256)
+    for (const std::string& fmtName : { std::string("tar.xz"), std::string("tar.bz2"), std::string("tar"), std::string("wim") }) {
+        CreateRequest fr;
+        fr.format = fmtName;
+        fr.outputPath = (tmp / ("fmt_test." + fmtName)).wstring();
+        fr.inputPaths = { (tmp / "single.txt").wstring() };
+        auto fRes = engine.Create(fr, nullptr, cancel);
+        CHECK(fRes.ok, "Create format " + fmtName);
+    }
+    CreateRequest aesZip;
+    aesZip.format = "zip";
+    aesZip.zipEncryption = "aes256";
+    aesZip.password.assign(L"AesSecret#2026");
+    aesZip.outputPath = (tmp / "aes256.zip").wstring();
+    aesZip.inputPaths = { (tmp / "single.txt").wstring() };
+    CHECK(engine.Create(aesZip, nullptr, cancel).ok, "Create AES-256 encrypted zip");
+
+    // 11. In-place Update() (add, replace by entryIndex, delete, MOTW preserved, refuses multi-volume)
+    fs::path editZip = tmp / "editable.zip";
+    CreateRequest ezReq;
+    ezReq.format = "zip";
+    ezReq.outputPath = editZip.wstring();
+    ezReq.inputPaths = { (tmp / "src_multi" / "a.txt").wstring(), (tmp / "src_multi" / "b.txt").wstring() };
+    CHECK(engine.Create(ezReq, nullptr, cancel).ok, "Create editable.zip");
+    CHECK(MotwUtil::WriteSandboxMotw(editZip.wstring()), "Stamp MOTW on editable.zip");
+
+    fs::path addedFile = tmp / "c.txt";
+    { std::ofstream(addedFile) << "file-c-added"; }
+    fs::path replacedFile = tmp / "a_new.txt";
+    { std::ofstream(replacedFile) << "file-a-replaced-v2"; }
+
+    auto origList = engine.List(editZip.wstring(), {});
+    uint32_t idxA = 0, idxB = 1;
+    for (const auto& e : origList.entries) {
+        if (e.path == L"a.txt") idxA = e.entryIndex;
+        if (e.path == L"b.txt") idxB = e.entryIndex;
+    }
+
+    UpdateRequest updReq;
+    updReq.archivePath = editZip.wstring();
+    updReq.addFiles.push_back({ addedFile.wstring(), L"c.txt" });
+    updReq.replaceEntries.push_back({ idxA, replacedFile.wstring() });
+    updReq.deleteIndices.push_back(idxB);
+    auto updRes = engine.Update(updReq, nullptr, cancel);
+    CHECK(updRes.ok, "Update editable.zip succeeds");
+    CHECK(MotwUtil::ReadMotw(editZip.wstring()).find("ZoneId=3") != std::string::npos, "MOTW preserved after atomic Update");
+
+    ExtractRequest extUpd;
+    extUpd.archivePath = editZip.wstring();
+    extUpd.destDir = (tmp / "out_updated").wstring();
+    extUpd.mode = "here";
+    CHECK(engine.Extract(extUpd, nullptr, cancel).ok, "Extract updated zip");
+    CHECK(fs::exists(tmp / "out_updated" / "a.txt") && !fs::exists(tmp / "out_updated" / "b.txt") && fs::exists(tmp / "out_updated" / "c.txt"),
+          "Updated zip has replaced a.txt, deleted b.txt, added c.txt");
+    {
+        std::ifstream f(tmp / "out_updated" / "a.txt");
+        std::string s; f >> s;
+        CHECK(s == "file-a-replaced-v2", "Replaced a.txt content matches");
+    }
+
+    UpdateRequest mvUpd;
+    mvUpd.archivePath = (tmp / "splitzip.zip.001").wstring();
+    mvUpd.deleteIndices.push_back(0);
+    auto mvUpdRes = engine.Update(mvUpd, nullptr, cancel);
+    CHECK(!mvUpdRes.ok && mvUpdRes.code == "ERR_FORMAT_READONLY", "Update refuses multi-volume archive");
+
     fs::remove_all(tmp, ec);
     CoUninitialize();
 }

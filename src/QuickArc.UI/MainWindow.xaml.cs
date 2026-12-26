@@ -20,11 +20,22 @@ public partial class MainWindow : Window
     private Point _dragStartPoint;
     private string _sortColumn = "名称";
     private bool _sortAscending = true;
+    private readonly List<FileSystemWatcher> _previewWatchers = new();
 
     private static readonly HashSet<string> ArchiveExts = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".tzst", ".iso", ".001"
+        ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2",
+        ".xz", ".txz", ".zst", ".tzst", ".iso", ".cab", ".wim",
+        ".lzma", ".arj", ".lzh", ".rpm", ".deb", ".dmg", ".vhd", ".vhdx",
+        ".001", ".r00", ".z01"
     };
+
+    private bool CanModifyCurrentArchive =>
+        !string.IsNullOrEmpty(_archivePath) &&
+        _probe is not null &&
+        !_probe.IsReadOnly &&
+        !_probe.IsMultiVolume &&
+        _probe.Format.ToLowerInvariant() is "zip" or "7z" or "tar" or "wim";
 
     private sealed class EntryRow
     {
@@ -52,8 +63,13 @@ public partial class MainWindow : Window
         ThemeManager.RegisterWindow(this);
         UpdateThemeIcon();
         UpdateShellMenuDot();
+        UpdateArchiveActionStates();
         ThreadBadge.Text = $"⚡ 多线程引擎 · {Environment.ProcessorCount} 线程";
-        Closed += async (_, _) => await _client.DisposeAsync();
+        Closed += async (_, _) =>
+        {
+            DisposeWatchers();
+            await _client.DisposeAsync();
+        };
         if (!string.IsNullOrEmpty(initialArchive) && File.Exists(initialArchive))
         {
             Loaded += async (_, _) => await OpenArchiveAsync(initialArchive);
@@ -63,6 +79,24 @@ public partial class MainWindow : Window
     private void UpdateThemeIcon()
     {
         ThemeIcon.Data = (Geometry)FindResource(ThemeManager.IsDark ? "IconSun" : "IconMoon");
+    }
+
+    private void DisposeWatchers()
+    {
+        foreach (var w in _previewWatchers)
+        {
+            try { w.EnableRaisingEvents = false; w.Dispose(); } catch { }
+        }
+        _previewWatchers.Clear();
+    }
+
+    private void UpdateArchiveActionStates()
+    {
+        bool hasArc = !string.IsNullOrEmpty(_archivePath);
+        bool canMod = CanModifyCurrentArchive;
+        ExtractSelBtn.IsEnabled = hasArc;
+        AddEntryBtn.IsEnabled = canMod;
+        DeleteEntryBtn.IsEnabled = canMod;
     }
 
     private void UpdateShellMenuDot()
@@ -134,6 +168,7 @@ public partial class MainWindow : Window
         _allEntries = listRes.Data.Entries;
         EmptyStatePanel.Visibility = Visibility.Collapsed;
         BrowserGrid.Visibility = Visibility.Visible;
+        UpdateArchiveActionStates();
         BuildFolderTree();
         RefreshEntryView();
 
@@ -345,7 +380,75 @@ public partial class MainWindow : Window
         if (File.Exists(targetFile))
         {
             DangerFileGuard.WriteSandboxZoneIdentifier(targetFile);
+            if (CanModifyCurrentArchive)
+            {
+                WatchPreviewFileForRepack(_archivePath, row.EntryIndex.Value, row.Name, targetFile);
+            }
             Process.Start(new ProcessStartInfo(targetFile) { UseShellExecute = true });
+        }
+    }
+
+    private void WatchPreviewFileForRepack(string archivePath, uint entryIndex, string displayName, string tempFilePath)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(tempFilePath);
+            string file = Path.GetFileName(tempFilePath);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(file)) return;
+
+            DateTime lastWrite = File.GetLastWriteTimeUtc(tempFilePath);
+            int pendingPrompt = 0;
+
+            var watcher = new FileSystemWatcher(dir, file)
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
+                EnableRaisingEvents = true
+            };
+            watcher.Changed += async (_, _) =>
+            {
+                await Task.Delay(800);
+                if (!File.Exists(tempFilePath)) return;
+                DateTime nowWrite = File.GetLastWriteTimeUtc(tempFilePath);
+                if (nowWrite <= lastWrite) return;
+                if (Interlocked.Exchange(ref pendingPrompt, 1) != 0) return;
+                lastWrite = nowWrite;
+
+                await Dispatcher.InvokeAsync(async () =>
+                {
+                    try
+                    {
+                        var r = MessageBox.Show(
+                            this,
+                            $"检测到「{displayName}」已在编辑器中保存修改。\n\n是否安全写回压缩包？（自动执行 .bak 原子替换与 MOTW 保留）",
+                            "QuickArc 写回确认",
+                            MessageBoxButton.YesNo,
+                            MessageBoxImage.Question);
+                        if (r == MessageBoxResult.Yes)
+                        {
+                            var upd = await _client.UpdateAsync(
+                                archivePath,
+                                replaceEntries: new[] { new ReplaceEntryItem(entryIndex, tempFilePath) },
+                                passwordCandidates: BuildPasswordList());
+                            if (!upd.Ok)
+                                MessageBox.Show($"{upd.Code}\n{upd.ErrorMessage}", "写回失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                            else
+                            {
+                                StatusText.Text = $"已写回：{displayName}";
+                                await OpenArchiveAsync(archivePath);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref pendingPrompt, 0);
+                    }
+                });
+            };
+            _previewWatchers.Add(watcher);
+        }
+        catch
+        {
+            // Non-fatal watcher setup.
         }
     }
 
@@ -405,7 +508,7 @@ public partial class MainWindow : Window
     {
         var dlg = new OpenFileDialog
         {
-            Filter = "压缩文件 (*.zip;*.7z;*.rar;*.tar;*.gz;*.tgz;*.bz2;*.xz;*.zst;*.tzst;*.iso;*.001)|*.zip;*.7z;*.rar;*.tar;*.gz;*.tgz;*.bz2;*.xz;*.zst;*.tzst;*.iso;*.001|所有文件 (*.*)|*.*"
+            Filter = "压缩与归档文件 (*.zip;*.7z;*.rar;*.tar;*.gz;*.tgz;*.bz2;*.tbz2;*.xz;*.txz;*.zst;*.tzst;*.iso;*.cab;*.wim;*.lzma;*.arj;*.lzh;*.rpm;*.deb;*.dmg;*.vhd;*.vhdx;*.001;*.r00;*.z01)|*.zip;*.7z;*.rar;*.tar;*.gz;*.tgz;*.bz2;*.tbz2;*.xz;*.txz;*.zst;*.tzst;*.iso;*.cab;*.wim;*.lzma;*.arj;*.lzh;*.rpm;*.deb;*.dmg;*.vhd;*.vhdx;*.001;*.r00;*.z01|所有文件 (*.*)|*.*"
         };
         if (dlg.ShowDialog() == true) await OpenArchiveAsync(dlg.FileName);
     }
@@ -426,10 +529,156 @@ public partial class MainWindow : Window
         var prog = new ProgressWindow { Owner = this };
         prog.Show();
         await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
-        var res = await client.ExtractAsync(_archivePath, dlg.FolderName, "smart", null, "overwrite", BuildPasswordList(), true, false, prog.CreateProgressReporter());
+        var res = await client.ExtractAsync(_archivePath, dlg.FolderName, "smart", null, App.Settings.ConflictPolicy, BuildPasswordList(), true, false, prog.CreateProgressReporter());
         prog.Close();
         if (!res.Ok) MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "解压失败", MessageBoxButton.OK, MessageBoxImage.Warning);
         else StatusText.Text = $"已解压到：{res.Data?.ResolvedOutputDir}";
+    }
+
+    private async void ExtractSelected_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_archivePath)) return;
+        var selectedRows = EntryList.SelectedItems.Cast<EntryRow>().ToList();
+        if (selectedRows.Count == 0)
+        {
+            MessageBox.Show("请先选中要提取的文件或文件夹。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var indices = CollectEntryIndices(selectedRows);
+        if (indices.Count == 0) return;
+
+        var dlg = new OpenFolderDialog { Title = "选择提取目标文件夹" };
+        if (dlg.ShowDialog() != true) return;
+        var prog = new ProgressWindow { Owner = this };
+        prog.Show();
+        await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
+        var res = await client.ExtractAsync(_archivePath, dlg.FolderName, "selected", indices, App.Settings.ConflictPolicy, BuildPasswordList(), true, false, prog.CreateProgressReporter());
+        prog.Close();
+        if (!res.Ok) MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "提取失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else StatusText.Text = $"已提取 {indices.Count} 项到：{dlg.FolderName}";
+    }
+
+    private List<uint> CollectEntryIndices(IEnumerable<EntryRow> rows)
+    {
+        var set = new HashSet<uint>();
+        foreach (var row in rows)
+        {
+            if (row.IsDir)
+            {
+                string prefix = row.FullPath.Trim('\\') + "\\";
+                foreach (var entry in _allEntries)
+                {
+                    string norm = entry.Path.Replace('/', '\\').Trim('\\');
+                    if (string.Equals(norm, row.FullPath, StringComparison.OrdinalIgnoreCase) ||
+                        norm.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        set.Add(entry.EntryIndex);
+                    }
+                }
+            }
+            else if (row.EntryIndex.HasValue)
+            {
+                set.Add(row.EntryIndex.Value);
+            }
+        }
+        return set.ToList();
+    }
+
+    private async void AddEntry_Click(object sender, RoutedEventArgs e)
+    {
+        if (!CanModifyCurrentArchive || string.IsNullOrEmpty(_archivePath))
+        {
+            MessageBox.Show("当前压缩包为只读或分卷格式，不支持直接添加文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dlg = new OpenFileDialog { Multiselect = true, Title = "选择要添加到压缩包的文件" };
+        if (dlg.ShowDialog() != true) return;
+
+        var items = dlg.FileNames.Select(f =>
+        {
+            string name = Path.GetFileName(f);
+            string rel = string.IsNullOrEmpty(_currentFolder) ? name : $"{_currentFolder}\\{name}";
+            return new AddFileItem(f, rel);
+        }).ToList();
+
+        StatusText.Text = $"正在添加 {items.Count} 个文件…";
+        var res = await _client.UpdateAsync(_archivePath, addFiles: items, passwordCandidates: BuildPasswordList());
+        if (!res.Ok) MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "添加失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else await OpenArchiveAsync(_archivePath);
+    }
+
+    private async void DeleteEntry_Click(object sender, RoutedEventArgs e)
+    {
+        if (!CanModifyCurrentArchive || string.IsNullOrEmpty(_archivePath))
+        {
+            MessageBox.Show("当前压缩包为只读或分卷格式，不支持删除条目。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var selectedRows = EntryList.SelectedItems.Cast<EntryRow>().ToList();
+        if (selectedRows.Count == 0) return;
+        var indices = CollectEntryIndices(selectedRows);
+        if (indices.Count == 0) return;
+
+        var confirm = MessageBox.Show(
+            $"确定从压缩包内永久删除选中的 {indices.Count} 项吗？\n（执行过程会自动使用 .bak 原子替换保护原包）",
+            "删除确认",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        StatusText.Text = $"正在删除 {indices.Count} 项…";
+        var res = await _client.UpdateAsync(_archivePath, deleteIndices: indices, passwordCandidates: BuildPasswordList());
+        if (!res.Ok) MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "删除失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        else await OpenArchiveAsync(_archivePath);
+    }
+
+    private void Info_Click(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_archivePath) || _probe is null) return;
+        ulong raw = 0, packed = 0;
+        int files = 0, dirs = 0;
+        foreach (var it in _allEntries)
+        {
+            if (it.IsDir) dirs++;
+            else { files++; raw += it.Size; packed += it.PackedSize; }
+        }
+        string ratio = raw > 0 && packed > 0 ? $"{packed * 100.0 / raw:F1}%" : "-";
+        MessageBox.Show(
+            $"文件：{_archivePath}\n" +
+            $"格式：{_probe.Format}\n" +
+            $"内容：{files} 个文件，{dirs} 个文件夹\n" +
+            $"原始大小：{FormatSize(raw)}\n" +
+            $"压缩大小：{FormatSize(packed)}（压缩率 {ratio}）\n" +
+            $"固实：{(_probe.IsSolid ? "是" : "否")} | 加密：{(_probe.IsEncrypted ? "是" : "否")} | 分卷：{(_probe.IsMultiVolume ? "是" : "否")}\n" +
+            $"可修改：{(CanModifyCurrentArchive ? "是（原子替换 + MOTW 保留）" : $"否（{_probe.ReadOnlyReason}）")}",
+            "压缩包属性",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+    }
+
+    private async void CtxPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (EntryList.SelectedItem is EntryRow row && !row.IsDir)
+            await SafeSandboxPreviewAsync(row);
+    }
+
+    private void CtxCopyPath_Click(object sender, RoutedEventArgs e)
+    {
+        if (EntryList.SelectedItem is EntryRow row)
+        {
+            Clipboard.SetText(row.FullPath);
+            StatusText.Text = $"已复制路径：{row.FullPath}";
+        }
+    }
+
+    private void Settings_Click(object sender, RoutedEventArgs e)
+    {
+        if (new SettingsDialog { Owner = this }.ShowDialog() == true)
+        {
+            UpdateThemeIcon();
+            UpdateShellMenuDot();
+            if (_archivePath is not null) RefreshEntryView();
+        }
     }
 
     private void NewArchive_Click(object sender, RoutedEventArgs e)
@@ -541,6 +790,7 @@ public partial class MainWindow : Window
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Back && !SearchBox.IsKeyboardFocused) UpDir_Click(sender, e);
+        else if (e.Key == Key.Delete && !SearchBox.IsKeyboardFocused && CanModifyCurrentArchive) DeleteEntry_Click(sender, e);
         else if (e.Key == Key.E && Keyboard.Modifiers == ModifierKeys.Control) SmartExtract_Click(sender, e);
         else if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) SearchBox.Focus();
         else if (e.Key == Key.F5 && !string.IsNullOrEmpty(_archivePath)) _ = OpenArchiveAsync(_archivePath);

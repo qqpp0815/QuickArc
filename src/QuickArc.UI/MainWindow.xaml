@@ -23,45 +23,57 @@
           </Button>
           <Button Style="{StaticResource ToolbarBtn}" Click="ExtractTo_Click">
             <StackPanel Orientation="Horizontal">
-              <Path Data="{StaticResource IconFolder}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,6,0"/>
+              <Path Data="{StaticResource IconFolder}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0"/>
               <TextBlock Text="解压到…" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
+          <Button x:Name="ExtractSelBtn" Style="{StaticResource ToolbarBtn}" Click="ExtractSelected_Click" ToolTip="只解压当前选中的文件/文件夹">
+            <TextBlock Text="提取选中" VerticalAlignment="Center"/>
+          </Button>
+          <Button x:Name="AddEntryBtn" Style="{StaticResource ToolbarBtn}" Click="AddEntry_Click" ToolTip="向当前可写压缩包添加文件">
+            <TextBlock Text="+ 添加" VerticalAlignment="Center"/>
+          </Button>
+          <Button x:Name="DeleteEntryBtn" Style="{StaticResource ToolbarBtn}" Click="DeleteEntry_Click" ToolTip="从压缩包删除选中项 (Delete)">
+            <TextBlock Text="删除" VerticalAlignment="Center"/>
+          </Button>
           <Button Style="{StaticResource ToolbarBtn}" Click="NewArchive_Click">
             <StackPanel Orientation="Horizontal">
-              <Path Data="{StaticResource IconAdd}" Fill="{DynamicResource AccentBrush}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,6,0"/>
-              <TextBlock Text="新建压缩" VerticalAlignment="Center"/>
+              <Path Data="{StaticResource IconAdd}" Fill="{DynamicResource AccentBrush}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0"/>
+              <TextBlock Text="新建" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
           <Button Style="{StaticResource ToolbarBtn}" Click="Test_Click">
             <StackPanel Orientation="Horizontal">
-              <Path Data="{StaticResource IconCheck}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,6,0"/>
+              <Path Data="{StaticResource IconCheck}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0"/>
               <TextBlock Text="测试" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
+          <Button Style="{StaticResource ToolbarBtn}" Click="Info_Click" ToolTip="查看归档属性">
+            <TextBlock Text="属性" VerticalAlignment="Center"/>
+          </Button>
           <Button Style="{StaticResource ToolbarBtn}" Click="OpenArchive_Click">
             <StackPanel Orientation="Horizontal">
-              <Path Data="{StaticResource IconOpen}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,6,0"/>
-              <TextBlock Text="打开包" VerticalAlignment="Center"/>
+              <Path Data="{StaticResource IconOpen}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0"/>
+              <TextBlock Text="打开" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
           <Button Style="{StaticResource ToolbarBtn}" Click="Vault_Click">
-            <StackPanel Orientation="Horizontal">
-              <Path Data="{StaticResource IconKey}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,6,0"/>
-              <TextBlock Text="密码本" VerticalAlignment="Center"/>
-            </StackPanel>
+            <TextBlock Text="密码本" VerticalAlignment="Center"/>
           </Button>
           <Button x:Name="ShellMenuBtn" Style="{StaticResource ToolbarBtn}" Click="ShellMenu_Click">
             <StackPanel Orientation="Horizontal">
-              <Ellipse x:Name="ShellStatusDot" Width="7" Height="7" Fill="{DynamicResource TextMuted}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-              <TextBlock Text="右键菜单" VerticalAlignment="Center"/>
+              <Ellipse x:Name="ShellStatusDot" Width="7" Height="7" Fill="{DynamicResource TextMuted}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+              <TextBlock Text="右键" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
           <Button x:Name="FileAssocBtn" Style="{StaticResource ToolbarBtn}" Click="FileAssoc_Click">
             <StackPanel Orientation="Horizontal">
-              <Ellipse x:Name="AssocStatusDot" Width="7" Height="7" Fill="{DynamicResource TextMuted}" Margin="0,0,6,0" VerticalAlignment="Center"/>
-              <TextBlock Text="文件关联" VerticalAlignment="Center"/>
+              <Ellipse x:Name="AssocStatusDot" Width="7" Height="7" Fill="{DynamicResource TextMuted}" Margin="0,0,5,0" VerticalAlignment="Center"/>
+              <TextBlock Text="关联" VerticalAlignment="Center"/>
             </StackPanel>
+          </Button>
+          <Button Style="{StaticResource ToolbarBtn}" Click="Settings_Click">
+            <TextBlock Text="设置" VerticalAlignment="Center"/>
           </Button>
           <Border x:Name="ReadOnlyBadge" Visibility="Collapsed" Background="{DynamicResource BadgeWarnBg}"
                   BorderBrush="{DynamicResource BadgeWarnBorder}" BorderThickness="1" CornerRadius="10"
@@ -144,6 +156,15 @@
                   PreviewMouseLeftButtonDown="EntryList_PreviewMouseLeftButtonDown"
                   MouseMove="EntryList_MouseMove"
                   GridViewColumnHeader.Click="EntryList_HeaderClick">
+          <ListView.ContextMenu>
+            <ContextMenu>
+              <MenuItem Header="打开 / 沙箱预览" Click="CtxPreview_Click"/>
+              <MenuItem Header="提取选中到…" Click="ExtractSelected_Click"/>
+              <Separator/>
+              <MenuItem Header="删除选中条目" Click="DeleteEntry_Click"/>
+              <MenuItem Header="复制包内路径" Click="CtxCopyPath_Click"/>
+            </ContextMenu>
+          </ListView.ContextMenu>
           <ListView.View>
             <GridView>
               <GridViewColumn Header="名称" Width="330">

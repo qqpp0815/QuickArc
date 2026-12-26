@@ -6,12 +6,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iomanip>
 #include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -323,6 +325,321 @@ private:
     FILETIME pendingMtime_{};
     bool hasMtime_ = false;
 };
+
+// Multi-volume split output stream (.001, .002, ...) with bounded 32-handle cache.
+class MultiVolumeOutStream final : public szabi::IOutStream {
+public:
+    static constexpr size_t kMaxOpenHandles = 32;
+
+    MultiVolumeOutStream(std::wstring basePath, uint64_t volumeSize)
+        : basePath_(std::move(basePath)),
+          volumeSize_(std::max<uint64_t>(volumeSize, 64ull * 1024ull)) {}
+
+    ~MultiVolumeOutStream() { CloseNow(); }
+
+    std::wstring FormatVolumePath(uint32_t volIndexZeroBased) const {
+        std::wostringstream oss;
+        oss << basePath_ << L"." << std::setw(3) << std::setfill(L'0') << (volIndexZeroBased + 1);
+        return oss.str();
+    }
+
+    std::wstring FirstVolumePath() const { return FormatVolumePath(0); }
+
+    uint32_t VolumeCount() const noexcept {
+        if (totalSize_ == 0) return 1;
+        return static_cast<uint32_t>((totalSize_ + volumeSize_ - 1) / volumeSize_);
+    }
+
+    uint64_t TotalBytes() const noexcept { return totalSize_; }
+
+    void CloseNow() {
+        for (auto& [idx, h] : openHandles_) {
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        openHandles_.clear();
+        lru_.clear();
+    }
+
+    void CleanupAll() {
+        CloseNow();
+        std::error_code ec;
+        for (uint32_t i = 0; i <= maxVolCreated_; ++i) {
+            fs::remove(FormatVolumePath(i), ec);
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == szabi::IID_ISequentialOutStream || riid == szabi::IID_IOutStream) {
+            *ppv = static_cast<szabi::IOutStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE Write(const void* data, szabi::UInt32 size, szabi::UInt32* processedSize) override {
+        if (processedSize) *processedSize = 0;
+        const auto* src = static_cast<const BYTE*>(data);
+        size_t offset = 0;
+        while (offset < size) {
+            uint32_t volIdx = static_cast<uint32_t>(pos_ / volumeSize_);
+            uint64_t volOff = pos_ % volumeSize_;
+            uint64_t spaceInVol = volumeSize_ - volOff;
+            DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(spaceInVol, size - offset));
+
+            HANDLE h = EnsureVolumeHandle(volIdx, true);
+            if (h == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(volOff);
+            if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return HRESULT_FROM_WIN32(GetLastError());
+
+            DWORD written = 0;
+            if (!WriteFile(h, src + offset, chunk, &written, nullptr)) return HRESULT_FROM_WIN32(GetLastError());
+            if (written == 0) return E_FAIL;
+
+            pos_ += written;
+            offset += written;
+            if (pos_ > totalSize_) totalSize_ = pos_;
+            if (volIdx > maxVolCreated_) maxVolCreated_ = volIdx;
+        }
+        if (processedSize) *processedSize = static_cast<szabi::UInt32>(offset);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Seek(szabi::Int64 offset, szabi::UInt32 seekOrigin, szabi::UInt64* newPosition) override {
+        int64_t target = 0;
+        if (seekOrigin == FILE_BEGIN) target = offset;
+        else if (seekOrigin == FILE_CURRENT) target = static_cast<int64_t>(pos_) + offset;
+        else if (seekOrigin == FILE_END) target = static_cast<int64_t>(totalSize_) + offset;
+        else return E_INVALIDARG;
+        if (target < 0) return HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK);
+        pos_ = static_cast<uint64_t>(target);
+        if (newPosition) *newPosition = pos_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetSize(szabi::UInt64 newSize) override {
+        if (newSize < totalSize_) {
+            uint32_t lastVol = (newSize == 0) ? 0 : static_cast<uint32_t>((newSize - 1) / volumeSize_);
+            uint64_t lastVolSize = (newSize == 0) ? 0 : (((newSize - 1) % volumeSize_) + 1);
+            HANDLE h = EnsureVolumeHandle(lastVol, true);
+            if (h != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER li{};
+                li.QuadPart = static_cast<LONGLONG>(lastVolSize);
+                SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
+                SetEndOfFile(h);
+            }
+            for (uint32_t i = lastVol + 1; i <= maxVolCreated_; ++i) {
+                auto it = openHandles_.find(i);
+                if (it != openHandles_.end()) {
+                    CloseHandle(it->second);
+                    openHandles_.erase(it);
+                }
+                std::error_code ec;
+                fs::remove(FormatVolumePath(i), ec);
+            }
+            maxVolCreated_ = lastVol;
+        }
+        totalSize_ = newSize;
+        return S_OK;
+    }
+
+private:
+    HANDLE EnsureVolumeHandle(uint32_t volIdx, bool create) {
+        auto it = openHandles_.find(volIdx);
+        if (it != openHandles_.end()) return it->second;
+
+        if (openHandles_.size() >= kMaxOpenHandles) {
+            uint32_t oldIdx = lru_.front();
+            lru_.pop_front();
+            auto oldIt = openHandles_.find(oldIdx);
+            if (oldIt != openHandles_.end()) {
+                CloseHandle(oldIt->second);
+                openHandles_.erase(oldIt);
+            }
+        }
+
+        std::wstring path = FormatVolumePath(volIdx);
+        DWORD disp = create ? OPEN_ALWAYS : OPEN_EXISTING;
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            openHandles_[volIdx] = h;
+            lru_.push_back(volIdx);
+        }
+        return h;
+    }
+
+    std::atomic<ULONG> ref_{1};
+    std::wstring basePath_;
+    uint64_t volumeSize_ = 0;
+    uint64_t pos_ = 0;
+    uint64_t totalSize_ = 0;
+    uint32_t maxVolCreated_ = 0;
+    std::unordered_map<uint32_t, HANDLE> openHandles_;
+    std::deque<uint32_t> lru_;
+};
+
+// Multi-volume contiguous read stream for .001, .002, ... archives.
+class MultiVolumeInStream final : public szabi::IInStream, public szabi::IStreamGetSize {
+public:
+    struct VolPart {
+        std::wstring path;
+        uint64_t startOffset = 0;
+        uint64_t size = 0;
+    };
+
+    explicit MultiVolumeInStream(std::vector<VolPart> parts, uint64_t totalSize)
+        : parts_(std::move(parts)), totalSize_(totalSize) {}
+
+    ~MultiVolumeInStream() {
+        if (curHandle_ != INVALID_HANDLE_VALUE) CloseHandle(curHandle_);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == szabi::IID_ISequentialInStream || riid == szabi::IID_IInStream) {
+            *ppv = static_cast<szabi::IInStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == szabi::IID_IStreamGetSize) {
+            *ppv = static_cast<szabi::IStreamGetSize*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE Read(void* data, szabi::UInt32 size, szabi::UInt32* processedSize) override {
+        if (processedSize) *processedSize = 0;
+        if (pos_ >= totalSize_ || size == 0) return S_OK;
+
+        auto* dst = static_cast<BYTE*>(data);
+        size_t copied = 0;
+        while (copied < size && pos_ < totalSize_) {
+            size_t idx = FindPartIndex(pos_);
+            if (idx >= parts_.size()) break;
+            if (!OpenPart(idx)) return HRESULT_FROM_WIN32(GetLastError());
+
+            uint64_t partOff = pos_ - parts_[idx].startOffset;
+            uint64_t partRemain = parts_[idx].size - partOff;
+            DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(partRemain, size - copied));
+
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(partOff);
+            if (!SetFilePointerEx(curHandle_, li, nullptr, FILE_BEGIN)) return HRESULT_FROM_WIN32(GetLastError());
+
+            DWORD got = 0;
+            if (!ReadFile(curHandle_, dst + copied, toRead, &got, nullptr)) return HRESULT_FROM_WIN32(GetLastError());
+            if (got == 0) break;
+            pos_ += got;
+            copied += got;
+        }
+        if (processedSize) *processedSize = static_cast<szabi::UInt32>(copied);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Seek(szabi::Int64 offset, szabi::UInt32 seekOrigin, szabi::UInt64* newPosition) override {
+        int64_t target = 0;
+        if (seekOrigin == FILE_BEGIN) target = offset;
+        else if (seekOrigin == FILE_CURRENT) target = static_cast<int64_t>(pos_) + offset;
+        else if (seekOrigin == FILE_END) target = static_cast<int64_t>(totalSize_) + offset;
+        else return E_INVALIDARG;
+        if (target < 0) return HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK);
+        pos_ = static_cast<uint64_t>(target);
+        if (newPosition) *newPosition = pos_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSize(szabi::UInt64* size) override {
+        if (!size) return E_POINTER;
+        *size = totalSize_;
+        return S_OK;
+    }
+
+private:
+    size_t FindPartIndex(uint64_t pos) const {
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            if (pos >= parts_[i].startOffset && pos < parts_[i].startOffset + parts_[i].size) return i;
+        }
+        return parts_.size();
+    }
+
+    bool OpenPart(size_t idx) {
+        if (curIdx_ == idx && curHandle_ != INVALID_HANDLE_VALUE) return true;
+        if (curHandle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(curHandle_);
+            curHandle_ = INVALID_HANDLE_VALUE;
+        }
+        curHandle_ = CreateFileW(
+            parts_[idx].path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        curIdx_ = idx;
+        return curHandle_ != INVALID_HANDLE_VALUE;
+    }
+
+    std::atomic<ULONG> ref_{1};
+    std::vector<VolPart> parts_;
+    uint64_t totalSize_ = 0;
+    uint64_t pos_ = 0;
+    HANDLE curHandle_ = INVALID_HANDLE_VALUE;
+    size_t curIdx_ = static_cast<size_t>(-1);
+};
+
+bool OpenArchiveInStream(const std::wstring& archivePath, szabi::IInStream** outStream, bool& outIsMultiVol) {
+    outIsMultiVol = false;
+    *outStream = nullptr;
+
+    std::wstring lower = PathSanitizer::ToLowerInvariant(archivePath);
+    if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, L".001") == 0) {
+        std::wstring base = archivePath.substr(0, archivePath.size() - 4);
+        std::wstring vol2 = base + L".002";
+        if (fs::exists(vol2)) {
+            std::vector<MultiVolumeInStream::VolPart> parts;
+            uint64_t total = 0;
+            for (uint32_t i = 1; i <= 9999; ++i) {
+                std::wostringstream oss;
+                oss << base << L"." << std::setw(3) << std::setfill(L'0') << i;
+                std::wstring p = oss.str();
+                std::error_code ec;
+                if (!fs::exists(p, ec)) break;
+                uint64_t sz = fs::file_size(p, ec);
+                if (ec) break;
+                parts.push_back({ p, total, sz });
+                total += sz;
+            }
+            if (parts.size() >= 2) {
+                outIsMultiVol = true;
+                *outStream = new MultiVolumeInStream(std::move(parts), total);
+                return true;
+            }
+        }
+    }
+
+    FileInStream* fsIn = nullptr;
+    if (!FileInStream::Open(archivePath, &fsIn)) return false;
+    *outStream = fsIn;
+    return true;
+}
 
 // Bounded thread-safe 8 MB in-memory ring buffer for zero-temp-file tar.zst / tar.gz streaming.
 class MemoryPipe {
@@ -1602,8 +1919,9 @@ ProbeResult SevenZipEngine::Probe(const std::wstring& archivePath) {
         if (FAILED(createObject_(&fmt->classId, &szabi::IID_IInArchive, reinterpret_cast<void**>(&arc))) || !arc) {
             continue;
         }
-        FileInStream* stream = nullptr;
-        if (!FileInStream::Open(archivePath, &stream)) {
+        szabi::IInStream* stream = nullptr;
+        bool isMultiVolSeq = false;
+        if (!OpenArchiveInStream(archivePath, &stream, isMultiVolSeq)) {
             arc->Release();
             res.code = "ERR_FILE_NOT_FOUND";
             res.errorMessage = "Cannot open archive file.";
@@ -1626,7 +1944,8 @@ ProbeResult SevenZipEngine::Probe(const std::wstring& archivePath) {
                 totalSize += GetPropUInt64(arc, i, szabi::PropID::kSize);
                 if (GetPropBool(arc, i, szabi::PropID::kEncrypted)) anyEncrypted = true;
             }
-            bool multiVol = IsMultiVolumeFilename(archivePath) ||
+            bool multiVol = isMultiVolSeq ||
+                            IsMultiVolumeFilename(archivePath) ||
                             GetArchiveBool(arc, szabi::PropID::kArcIsVolume) ||
                             GetArchiveUInt64(arc, szabi::PropID::kNumVolumes) > 1;
             bool solid = GetArchiveBool(arc, szabi::PropID::kSolid);
@@ -1698,8 +2017,9 @@ ListResult SevenZipEngine::List(const std::wstring& archivePath, const std::vect
             if (FAILED(createObject_(&fmt->classId, &szabi::IID_IInArchive, reinterpret_cast<void**>(&arc))) || !arc) {
                 continue;
             }
-            FileInStream* stream = nullptr;
-            if (!FileInStream::Open(archivePath, &stream)) {
+            szabi::IInStream* stream = nullptr;
+            bool isMv = false;
+            if (!OpenArchiveInStream(archivePath, &stream, isMv)) {
                 arc->Release();
                 res.code = "ERR_FILE_NOT_FOUND";
                 res.errorMessage = "Cannot open archive file.";
@@ -1777,6 +2097,8 @@ void ApplyOutArchiveProperties(
     const std::string& level,
     bool encryptHeaders,
     bool hasPassword,
+    const std::string& zipEncryption,
+    bool solid,
     uint32_t threads) {
     szabi::ISetProperties* setProps = nullptr;
     if (FAILED(outArc->QueryInterface(szabi::IID_ISetProperties, reinterpret_cast<void**>(&setProps))) || !setProps) {
@@ -1839,10 +2161,13 @@ void ApplyOutArchiveProperties(
         names.push_back(L"mt"); vals.push_back(makeU32(threads));
         names.push_back(L"mm"); vals.push_back(makeStr(L"Deflate"));
         names.push_back(L"cu"); vals.push_back(makeBool(true)); // UTF-8 filenames for cross-platform interop
+        if (hasPassword && LowerAscii(zipEncryption) == "aes256") {
+            names.push_back(L"em"); vals.push_back(makeStr(L"AES256"));
+        }
     } else if (fmtLower == "7z") {
         names.push_back(L"x");  vals.push_back(makeU32(xLevel));
         names.push_back(L"mt"); vals.push_back(makeU32(threads));
-        if (level == "store") {
+        if (!solid || level == "store") {
             names.push_back(L"s"); vals.push_back(makeBool(false));
         } else if (level == "fast") {
             names.push_back(L"s"); vals.push_back(makeStr(L"64m"));
@@ -1850,6 +2175,10 @@ void ApplyOutArchiveProperties(
         if (encryptHeaders && hasPassword) {
             names.push_back(L"he"); vals.push_back(makeBool(true));
         }
+    } else if (fmtLower == "wim") {
+        // WIM uses its own clean default flags (no x=9 LZMA error).
+        setProps->Release();
+        return;
     } else if (fmtLower == "zstd" || fmtLower == "zst") {
         ULONG zLevel = 3;
         if (level == "store" || level == "fast") zLevel = 1;
@@ -1936,8 +2265,9 @@ ExtractResult SevenZipEngine::ExtractInternal(
             if (FAILED(createObject_(&fmt->classId, &szabi::IID_IInArchive, reinterpret_cast<void**>(&arc))) || !arc) {
                 continue;
             }
-            FileInStream* stream = nullptr;
-            if (!FileInStream::Open(req.archivePath, &stream)) {
+            szabi::IInStream* stream = nullptr;
+            bool isMv = false;
+            if (!OpenArchiveInStream(req.archivePath, &stream, isMv)) {
                 arc->Release();
                 res.code = "ERR_FILE_NOT_FOUND";
                 res.errorMessage = "Cannot open archive file.";
@@ -2127,6 +2457,10 @@ CreateResult SevenZipEngine::CreateSingleStage(
     const std::string& level,
     const SecureStringBuffer& password,
     bool encryptHeaders,
+    const std::string& zipEncryption,
+    bool solid,
+    uint32_t threadCount,
+    uint64_t volumeSizeBytes,
     ProgressCallback progress,
     std::atomic_bool& cancelFlag) {
     CreateResult res;
@@ -2145,46 +2479,69 @@ CreateResult SevenZipEngine::CreateSingleStage(
         return res;
     }
 
+    uint32_t hwThreads = GetHardwareThreads();
+    uint32_t threads = (threadCount > 0) ? std::min(threadCount, hwThreads) : hwThreads;
     std::string fmtLower = LowerAscii(fmt.name);
-    ApplyOutArchiveProperties(outArc, fmtLower, level, encryptHeaders, !password.empty(), GetHardwareThreads());
+    ApplyOutArchiveProperties(outArc, fmtLower, level, encryptHeaders, !password.empty(), zipEncryption, solid, threads);
 
     std::error_code ec;
     auto parent = fs::path(outputPath).parent_path();
     if (!parent.empty()) fs::create_directories(parent, ec);
 
-    FileOutStream* outStream = nullptr;
-    if (!FileOutStream::Create(outputPath, &outStream)) {
-        outArc->Release();
-        res.code = "ERR_FILE_LOCKED";
-        res.errorMessage = "Cannot create output archive file.";
-        return res;
+    bool useSplit = (volumeSizeBytes > 0);
+    FileOutStream* singleOut = nullptr;
+    MultiVolumeOutStream* multiOut = nullptr;
+    szabi::IOutStream* outStream = nullptr;
+
+    if (useSplit) {
+        multiOut = new MultiVolumeOutStream(outputPath, volumeSizeBytes);
+        outStream = multiOut;
+    } else {
+        if (!FileOutStream::Create(outputPath, &singleOut)) {
+            outArc->Release();
+            res.code = "ERR_FILE_LOCKED";
+            res.errorMessage = "Cannot create output archive file.";
+            return res;
+        }
+        outStream = singleOut;
     }
 
     auto* cb = new UpdateCallback(items, password, progress, cancelFlag);
     HRESULT hr = outArc->UpdateItems(outStream, static_cast<szabi::UInt32>(items.size()), cb);
     cb->Release();
-    outStream->CloseNow();
+
+    uint32_t volCount = 1;
+    uint64_t totalBytes = 0;
+    std::wstring finalOutPath = outputPath;
+    if (useSplit) {
+        multiOut->CloseNow();
+        volCount = multiOut->VolumeCount();
+        totalBytes = multiOut->TotalBytes();
+        finalOutPath = multiOut->FirstVolumePath();
+    } else {
+        singleOut->CloseNow();
+        totalBytes = fs::file_size(outputPath, ec);
+    }
+
+    if (cancelFlag.load() || FAILED(hr)) {
+        if (useSplit) multiOut->CleanupAll();
+        else fs::remove(outputPath, ec);
+        outStream->Release();
+        outArc->Release();
+        res.code = cancelFlag.load() ? "ERR_CANCELLED" : "ERR_ENGINE_CRASH";
+        res.errorMessage = cancelFlag.load() ? "Operation cancelled." : "Archive creation failed.";
+        return res;
+    }
+
     outStream->Release();
     outArc->Release();
 
-    if (cancelFlag.load()) {
-        fs::remove(outputPath, ec);
-        res.code = "ERR_CANCELLED";
-        res.errorMessage = "Operation cancelled.";
-        return res;
-    }
-    if (FAILED(hr)) {
-        fs::remove(outputPath, ec);
-        res.code = "ERR_ENGINE_CRASH";
-        res.errorMessage = "Archive creation failed.";
-        return res;
-    }
-
     res.ok = true;
     res.code = "OK";
-    res.outputPath = outputPath;
+    res.outputPath = finalOutPath;
     res.entryCount = static_cast<uint32_t>(items.size());
-    res.archiveBytes = fs::file_size(outputPath, ec);
+    res.archiveBytes = totalBytes;
+    res.volumeCount = volCount;
     return res;
 }
 
@@ -2390,6 +2747,8 @@ CreateResult SevenZipEngine::CreateTarCompoundStreaming(
     const std::wstring& outputPath,
     const std::vector<std::wstring>& inputPaths,
     const std::string& level,
+    uint32_t threadCount,
+    uint64_t volumeSizeBytes,
     ProgressCallback progress,
     std::atomic_bool& cancelFlag) {
     CreateResult res;
@@ -2404,6 +2763,8 @@ CreateResult SevenZipEngine::CreateTarCompoundStreaming(
     uint64_t totalBytes = 0;
     for (const auto& it : items) totalBytes += it.size;
     uint32_t entryCount = static_cast<uint32_t>(items.size());
+    uint32_t hwThreads = GetHardwareThreads();
+    uint32_t threads = (threadCount > 0) ? std::min(threadCount, hwThreads) : hwThreads;
 
     std::error_code ec;
     auto parent = fs::path(outputPath).parent_path();
@@ -2419,16 +2780,37 @@ CreateResult SevenZipEngine::CreateTarCompoundStreaming(
         pipe->CloseWriter(!ok);
     });
 
+    bool useSplit = (volumeSizeBytes > 0);
     HRESULT compHr = E_FAIL;
+    uint32_t volCount = 1;
+    uint64_t arcBytes = 0;
+    std::wstring finalOutPath = outputPath;
+
     szabi::IOutArchive* compArc = nullptr;
     if (SUCCEEDED(createObject_(&compFmt.classId, &szabi::IID_IOutArchive, reinterpret_cast<void**>(&compArc))) && compArc) {
-        ApplyOutArchiveProperties(compArc, LowerAscii(compFmt.name), level, false, false, GetHardwareThreads());
-        FileOutStream* outStream = nullptr;
-        if (FileOutStream::Create(outputPath, &outStream)) {
+        ApplyOutArchiveProperties(compArc, LowerAscii(compFmt.name), level, false, false, "zipcrypto", false, threads);
+        FileOutStream* singleOut = nullptr;
+        MultiVolumeOutStream* multiOut = nullptr;
+        szabi::IOutStream* outStream = nullptr;
+        if (useSplit) {
+            multiOut = new MultiVolumeOutStream(outputPath, volumeSizeBytes);
+            outStream = multiOut;
+        } else if (FileOutStream::Create(outputPath, &singleOut)) {
+            outStream = singleOut;
+        }
+        if (outStream) {
             auto* compCb = new PipeSingleItemUpdateCallback(innerTarName, totalBytes, pipe, progress, cancelFlag);
             compHr = compArc->UpdateItems(outStream, 1, compCb);
             compCb->Release();
-            outStream->CloseNow();
+            if (useSplit) {
+                multiOut->CloseNow();
+                volCount = multiOut->VolumeCount();
+                arcBytes = multiOut->TotalBytes();
+                finalOutPath = multiOut->FirstVolumePath();
+                if (FAILED(compHr) || cancelFlag.load()) multiOut->CleanupAll();
+            } else {
+                singleOut->CloseNow();
+            }
             outStream->Release();
         }
         compArc->Release();
@@ -2437,13 +2819,13 @@ CreateResult SevenZipEngine::CreateTarCompoundStreaming(
     producer.join();
 
     if (cancelFlag.load()) {
-        fs::remove(outputPath, ec);
+        if (!useSplit) fs::remove(outputPath, ec);
         res.code = "ERR_CANCELLED";
         res.errorMessage = "Operation cancelled.";
         return res;
     }
     if (FAILED(tarHr) || FAILED(compHr)) {
-        fs::remove(outputPath, ec);
+        if (!useSplit) fs::remove(outputPath, ec);
         // Fallback: write POSIX.1-2001 PAX UTF-8 tar to temp file, then compress with 7z.dll codec.
         std::wstring tempTar = outputPath + L".quickarc_tmp.tar";
         if (!WritePaxTarToFile(items, tempTar, cancelFlag)) {
@@ -2453,7 +2835,7 @@ CreateResult SevenZipEngine::CreateTarCompoundStreaming(
             return res;
         }
         SecureStringBuffer emptyPwd;
-        auto s2 = CreateSingleStage(compFmt, outputPath, { tempTar }, level, emptyPwd, false, progress, cancelFlag);
+        auto s2 = CreateSingleStage(compFmt, outputPath, { tempTar }, level, emptyPwd, false, "zipcrypto", false, threads, volumeSizeBytes, progress, cancelFlag);
         fs::remove(tempTar, ec);
         s2.entryCount = entryCount;
         return s2;
@@ -2466,9 +2848,10 @@ CreateResult SevenZipEngine::CreateTarCompoundStreaming(
 
     res.ok = true;
     res.code = "OK";
-    res.outputPath = outputPath;
+    res.outputPath = finalOutPath;
     res.entryCount = entryCount;
-    res.archiveBytes = fs::file_size(outputPath, ec);
+    res.volumeCount = volCount;
+    res.archiveBytes = useSplit ? arcBytes : fs::file_size(outputPath, ec);
     return res;
 }
 
@@ -2479,7 +2862,7 @@ CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback p
     // D1=A hard compliance boundary: NEVER create RAR archives.
     if (fmtLower == "rar" || fmtLower == "rar5" || HasExtensionInsensitive(req.outputPath, L".rar")) {
         res.code = "ERR_FORMAT_READONLY";
-        res.errorMessage = "Creating RAR archives is forbidden (D1=A compliance). Use zip, 7z, or zst.";
+        res.errorMessage = "Creating RAR archives is forbidden (D1=A compliance). Use zip, 7z, zst, or tar.*.";
         return res;
     }
 
@@ -2489,22 +2872,27 @@ CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback p
         return res;
     }
 
-    // Smart guard: single-stream zst with directory or multiple inputs auto-routes to tar.zst streaming pipeline.
-    if ((fmtLower == "zst" || fmtLower == "zstd") &&
-        (req.inputPaths.size() > 1 || (!req.inputPaths.empty() && fs::is_directory(req.inputPaths[0])))) {
+    // Smart guard: single-stream zst/xz with directory or multiple inputs auto-routes to tar.zst/tar.xz.
+    bool multiOrDir = (req.inputPaths.size() > 1 || (!req.inputPaths.empty() && fs::is_directory(req.inputPaths[0])));
+    if ((fmtLower == "zst" || fmtLower == "zstd") && multiOrDir) {
         fmtLower = "tar.zst";
+    } else if (fmtLower == "xz" && multiOrDir) {
+        fmtLower = "tar.xz";
     }
 
-    // Zero-temp-file streaming pipeline for tar.gz / tar.zst (with safe fallback)
-    if (fmtLower == "tar.gz" || fmtLower == "tar.zst") {
+    // Streaming POSIX PAX compound tar pipeline for tar.gz / tar.zst / tar.xz / tar.bz2
+    if (fmtLower == "tar.gz" || fmtLower == "tar.zst" || fmtLower == "tar.xz" || fmtLower == "tar.bz2") {
         auto* tarFmt = FindFormatByName("tar");
-        auto* compFmt = FindFormatByName(fmtLower == "tar.gz" ? "gzip" : "zstd");
+        std::string codec = (fmtLower == "tar.gz") ? "gzip"
+            : (fmtLower == "tar.zst") ? "zstd"
+            : (fmtLower == "tar.xz") ? "xz" : "bzip2";
+        auto* compFmt = FindFormatByName(codec);
         if (!tarFmt || !compFmt) {
             res.code = "ERR_FORMAT_UNSUPPORTED";
             res.errorMessage = "Required tar/codec handler unavailable in 7z.dll.";
             return res;
         }
-        return CreateTarCompoundStreaming(*tarFmt, *compFmt, req.outputPath, req.inputPaths, req.level, progress, cancelFlag);
+        return CreateTarCompoundStreaming(*tarFmt, *compFmt, req.outputPath, req.inputPaths, req.level, req.threadCount, req.volumeSizeBytes, progress, cancelFlag);
     }
 
     const FormatDescriptor* fmt = FindFormatByName(fmtLower);
@@ -2514,7 +2902,398 @@ CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback p
         return res;
     }
 
-    return CreateSingleStage(*fmt, req.outputPath, req.inputPaths, req.level, req.password, req.encryptHeaders, progress, cancelFlag);
+    return CreateSingleStage(*fmt, req.outputPath, req.inputPaths, req.level, req.password, req.encryptHeaders, req.zipEncryption, req.solid, req.threadCount, req.volumeSizeBytes, progress, cancelFlag);
+}
+
+namespace {
+
+struct PlanItem {
+    bool isExisting = false;
+    bool replaceData = false;
+    uint32_t oldIndex = static_cast<uint32_t>(-1);
+    std::wstring diskPath;
+    std::wstring relPath;
+    bool isDir = false;
+    uint64_t size = 0;
+    uint32_t attrib = FILE_ATTRIBUTE_NORMAL;
+    FILETIME ctime{};
+    FILETIME atime{};
+    FILETIME mtime{};
+};
+
+class ArchivePatchUpdateCallback final : public szabi::IArchiveUpdateCallback,
+                                         public szabi::ICryptoGetTextPassword2 {
+public:
+    ArchivePatchUpdateCallback(
+        std::vector<PlanItem> items,
+        const std::wstring* password,
+        ProgressCallback progress,
+        std::atomic_bool& cancelFlag)
+        : items_(std::move(items)), progress_(std::move(progress)), cancelFlag_(cancelFlag) {
+        if (password && !password->empty()) {
+            password_.assign(*password);
+            hasPassword_ = true;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == szabi::IID_IProgress || riid == szabi::IID_IArchiveUpdateCallback) {
+            *ppv = static_cast<szabi::IArchiveUpdateCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == szabi::IID_ICryptoGetTextPassword2) {
+            *ppv = static_cast<szabi::ICryptoGetTextPassword2*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --ref_;
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE SetTotal(szabi::UInt64 total) override { totalBytes_ = total; return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetCompleted(const szabi::UInt64* completeValue) override {
+        if (cancelFlag_.load()) return E_ABORT;
+        if (completeValue && progress_) {
+            auto now = std::chrono::steady_clock::now();
+            if (now - lastProgress_ >= std::chrono::milliseconds(80) || *completeValue >= totalBytes_) {
+                lastProgress_ = now;
+                ProgressInfo info;
+                info.completedBytes = *completeValue;
+                info.totalBytes = totalBytes_;
+                info.percent = totalBytes_ > 0
+                    ? static_cast<int>(std::min<uint64_t>(100, (*completeValue * 100) / totalBytes_))
+                    : 0;
+                info.currentFile = currentFile_;
+                progress_(info);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetUpdateItemInfo(szabi::UInt32 index, szabi::Int32* newData, szabi::Int32* newProperties, szabi::UInt32* indexInArchive) override {
+        if (index >= items_.size()) return E_INVALIDARG;
+        const auto& it = items_[index];
+        if (it.isExisting && !it.replaceData) {
+            if (newData) *newData = 0;
+            if (newProperties) *newProperties = 0;
+            if (indexInArchive) *indexInArchive = it.oldIndex;
+        } else if (it.isExisting && it.replaceData) {
+            if (newData) *newData = 1;
+            if (newProperties) *newProperties = 1;
+            if (indexInArchive) *indexInArchive = it.oldIndex;
+        } else {
+            if (newData) *newData = 1;
+            if (newProperties) *newProperties = 1;
+            if (indexInArchive) *indexInArchive = static_cast<szabi::UInt32>(-1);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetProperty(szabi::UInt32 index, PROPID propID, PROPVARIANT* value) override {
+        PropVariantInit(value);
+        if (index >= items_.size()) return E_INVALIDARG;
+        const auto& it = items_[index];
+        switch (propID) {
+            case szabi::PropID::kPath:
+                value->vt = VT_BSTR;
+                value->bstrVal = SysAllocString(it.relPath.c_str());
+                break;
+            case szabi::PropID::kIsDir:
+                value->vt = VT_BOOL;
+                value->boolVal = it.isDir ? VARIANT_TRUE : VARIANT_FALSE;
+                break;
+            case szabi::PropID::kSize:
+                value->vt = VT_UI8;
+                value->uhVal.QuadPart = it.isDir ? 0 : it.size;
+                break;
+            case szabi::PropID::kAttrib:
+                value->vt = VT_UI4;
+                value->ulVal = it.attrib;
+                break;
+            case szabi::PropID::kCTime:
+                value->vt = VT_FILETIME; value->filetime = it.ctime; break;
+            case szabi::PropID::kATime:
+                value->vt = VT_FILETIME; value->filetime = it.atime; break;
+            case szabi::PropID::kMTime:
+                value->vt = VT_FILETIME; value->filetime = it.mtime; break;
+            default:
+                break;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetStream(szabi::UInt32 index, szabi::ISequentialInStream** inStream) override {
+        if (cancelFlag_.load()) return E_ABORT;
+        *inStream = nullptr;
+        if (index >= items_.size()) return E_INVALIDARG;
+        const auto& it = items_[index];
+        currentFile_ = it.relPath;
+        if (it.isDir || (it.isExisting && !it.replaceData)) return S_OK;
+        FileInStream* s = nullptr;
+        if (!FileInStream::Open(it.diskPath, &s)) return HRESULT_FROM_WIN32(GetLastError());
+        *inStream = s;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetOperationResult(szabi::Int32) override {
+        return cancelFlag_.load() ? E_ABORT : S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CryptoGetTextPassword2(szabi::Int32* passwordIsDefined, BSTR* password) override {
+        if (passwordIsDefined) *passwordIsDefined = hasPassword_ ? 1 : 0;
+        if (!password) return E_POINTER;
+        if (!hasPassword_) { *password = nullptr; return S_OK; }
+        std::wstring tmp = password_.copy_wide();
+        *password = SysAllocStringLen(tmp.data(), static_cast<UINT>(tmp.size()));
+        WipeString(tmp);
+        return *password ? S_OK : E_OUTOFMEMORY;
+    }
+
+private:
+    std::atomic<ULONG> ref_{1};
+    std::vector<PlanItem> items_;
+    SecureStringBuffer password_;
+    bool hasPassword_ = false;
+    ProgressCallback progress_;
+    std::atomic_bool& cancelFlag_;
+    uint64_t totalBytes_ = 0;
+    std::wstring currentFile_;
+    std::chrono::steady_clock::time_point lastProgress_{};
+};
+
+} // namespace
+
+UpdateResult SevenZipEngine::Update(const UpdateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) {
+    UpdateResult res;
+    if (!IsLoaded()) {
+        res.code = "ERR_ENGINE_CRASH";
+        res.errorMessage = loadError_;
+        return res;
+    }
+    if (!fs::exists(req.archivePath)) {
+        res.code = "ERR_FILE_NOT_FOUND";
+        res.errorMessage = "Archive file not found.";
+        return res;
+    }
+    if (IsMultiVolumeFilename(req.archivePath)) {
+        res.code = "ERR_FORMAT_READONLY";
+        res.errorMessage = "Multi-volume archives are read-only.";
+        return res;
+    }
+
+    ProbeResult probe = Probe(req.archivePath);
+    if (!probe.ok) {
+        res.code = probe.code;
+        res.errorMessage = probe.errorMessage;
+        return res;
+    }
+    if (!probe.readOnlyReason.empty()) {
+        res.code = "ERR_FORMAT_READONLY";
+        res.errorMessage = probe.readOnlyReason;
+        return res;
+    }
+    const FormatDescriptor* fmt = FindFormatByName(probe.format);
+    if (!fmt || !fmt->canUpdate) {
+        res.code = "ERR_FORMAT_READONLY";
+        res.errorMessage = "Format does not support in-place modification: " + probe.format;
+        return res;
+    }
+
+    // ADR P1-E: Solid 7z free disk space precheck
+    std::error_code ec;
+    uint64_t arcFileBytes = fs::file_size(req.archivePath, ec);
+    if (probe.isSolid) {
+        fs::path parentDir = fs::path(req.archivePath).parent_path();
+        ULARGE_INTEGER freeAvail{};
+        if (GetDiskFreeSpaceExW(parentDir.empty() ? L"." : parentDir.c_str(), &freeAvail, nullptr, nullptr)) {
+            uint64_t needBytes = std::max<uint64_t>((arcFileBytes * 5ull) / 2ull, probe.totalUncompressedBytes + arcFileBytes);
+            if (freeAvail.QuadPart < needBytes) {
+                res.code = "ERR_DISK_SPACE_LOW";
+                res.errorMessage = "Insufficient free disk space to safely repack solid 7z archive.";
+                return res;
+            }
+        }
+    }
+
+    std::vector<std::optional<std::wstring>> attempts;
+    attempts.push_back(std::nullopt);
+    for (const auto& p : req.passwords) {
+        if (!p.empty()) attempts.push_back(p.copy_wide());
+    }
+
+    std::string origMotw = MotwUtil::ReadMotw(req.archivePath);
+    std::wstring tmpPath = req.archivePath + L".quickarc_new.tmp";
+    std::wstring bakPath = req.archivePath + L".quickarc.bak";
+    bool sawBadPwd = false;
+
+    for (size_t ai = 0; ai < attempts.size(); ++ai) {
+        const std::wstring* pwdPtr = attempts[ai].has_value() ? &(*attempts[ai]) : nullptr;
+
+        szabi::IInArchive* inArc = nullptr;
+        if (FAILED(createObject_(&fmt->classId, &szabi::IID_IInArchive, reinterpret_cast<void**>(&inArc))) || !inArc) {
+            res.code = "ERR_ENGINE_CRASH";
+            res.errorMessage = "Failed to instantiate archive handler.";
+            break;
+        }
+        FileInStream* inStream = nullptr;
+        if (!FileInStream::Open(req.archivePath, &inStream)) {
+            inArc->Release();
+            res.code = "ERR_FILE_NOT_FOUND";
+            res.errorMessage = "Cannot open archive.";
+            break;
+        }
+        auto* openCb = new OpenCallback(req.archivePath, pwdPtr);
+        szabi::UInt64 maxCheck = 4ull * 1024ull * 1024ull;
+        HRESULT openHr = inArc->Open(inStream, &maxCheck, openCb);
+        bool asked = openCb->PasswordRequested();
+        openCb->Release();
+        if (openHr != S_OK) {
+            inStream->Release();
+            inArc->Release();
+            if (asked) { sawBadPwd = true; continue; }
+            res.code = "ERR_ARCHIVE_CORRUPT";
+            res.errorMessage = "Failed to open archive for update.";
+            break;
+        }
+
+        szabi::IOutArchive* outArc = nullptr;
+        if (FAILED(inArc->QueryInterface(szabi::IID_IOutArchive, reinterpret_cast<void**>(&outArc))) || !outArc) {
+            inArc->Close();
+            inStream->Release();
+            inArc->Release();
+            res.code = "ERR_FORMAT_READONLY";
+            res.errorMessage = "Format handler does not support IOutArchive update.";
+            break;
+        }
+
+        std::unordered_set<uint32_t> delSet(req.deleteIndices.begin(), req.deleteIndices.end());
+        std::unordered_map<uint32_t, std::wstring> repMap;
+        for (const auto& rp : req.replaceEntries) {
+            repMap[rp.entryIndex] = rp.diskPath;
+        }
+
+        std::vector<PlanItem> plan;
+        szabi::UInt32 numItems = 0;
+        inArc->GetNumberOfItems(&numItems);
+        for (szabi::UInt32 i = 0; i < numItems; ++i) {
+            if (delSet.count(i)) continue;
+            auto repIt = repMap.find(i);
+            if (repIt != repMap.end()) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (!GetFileAttributesExW(repIt->second.c_str(), GetFileExInfoStandard, &fad)) continue;
+                PlanItem pi;
+                pi.isExisting = true;
+                pi.replaceData = true;
+                pi.oldIndex = i;
+                pi.diskPath = repIt->second;
+                pi.relPath = GetPropString(inArc, i, szabi::PropID::kPath);
+                pi.isDir = false;
+                pi.attrib = fad.dwFileAttributes;
+                pi.ctime = fad.ftCreationTime;
+                pi.atime = fad.ftLastAccessTime;
+                pi.mtime = fad.ftLastWriteTime;
+                ULARGE_INTEGER sz{}; sz.LowPart = fad.nFileSizeLow; sz.HighPart = fad.nFileSizeHigh;
+                pi.size = sz.QuadPart;
+                plan.push_back(std::move(pi));
+            } else {
+                PlanItem pi;
+                pi.isExisting = true;
+                pi.replaceData = false;
+                pi.oldIndex = i;
+                plan.push_back(std::move(pi));
+            }
+        }
+
+        for (const auto& add : req.addFiles) {
+            fs::path p(add.diskPath);
+            if (!fs::exists(p, ec)) continue;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) continue;
+            PlanItem pi;
+            pi.isExisting = false;
+            pi.diskPath = p.wstring();
+            pi.relPath = PathSanitizer::NormalizeSlashesToBackslash(
+                add.archiveRelPath.empty() ? p.filename().wstring() : add.archiveRelPath);
+            pi.isDir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            pi.attrib = fad.dwFileAttributes;
+            pi.ctime = fad.ftCreationTime;
+            pi.atime = fad.ftLastAccessTime;
+            pi.mtime = fad.ftLastWriteTime;
+            if (!pi.isDir) {
+                ULARGE_INTEGER sz{}; sz.LowPart = fad.nFileSizeLow; sz.HighPart = fad.nFileSizeHigh;
+                pi.size = sz.QuadPart;
+            }
+            plan.push_back(std::move(pi));
+        }
+
+        ApplyOutArchiveProperties(outArc, LowerAscii(fmt->name), req.level, false, pwdPtr != nullptr, "zipcrypto", probe.isSolid, GetHardwareThreads());
+
+        FileOutStream* outStream = nullptr;
+        if (!FileOutStream::Create(tmpPath, &outStream)) {
+            outArc->Release();
+            inArc->Close();
+            inStream->Release();
+            inArc->Release();
+            res.code = "ERR_FILE_LOCKED";
+            res.errorMessage = "Cannot create temporary archive for update.";
+            break;
+        }
+
+        auto* updCb = new ArchivePatchUpdateCallback(plan, pwdPtr, progress, cancelFlag);
+        HRESULT updHr = outArc->UpdateItems(outStream, static_cast<szabi::UInt32>(plan.size()), updCb);
+        updCb->Release();
+        outStream->CloseNow();
+        outStream->Release();
+        outArc->Release();
+        inArc->Close();
+        inStream->Release();
+        inArc->Release();
+
+        if (cancelFlag.load() || FAILED(updHr)) {
+            fs::remove(tmpPath, ec);
+            res.code = cancelFlag.load() ? "ERR_CANCELLED" : "ERR_ENGINE_CRASH";
+            res.errorMessage = cancelFlag.load() ? "Update cancelled." : "Archive update failed.";
+            break;
+        }
+
+        // Atomic .bak swap with immediate rollback on failure (ADR P1-E)
+        if (!MoveFileExW(req.archivePath.c_str(), bakPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            fs::remove(tmpPath, ec);
+            res.code = "ERR_FILE_LOCKED";
+            res.errorMessage = "Original archive is locked by another process.";
+            break;
+        }
+        if (!MoveFileExW(tmpPath.c_str(), req.archivePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            MoveFileExW(bakPath.c_str(), req.archivePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+            fs::remove(tmpPath, ec);
+            res.code = "ERR_FILE_LOCKED";
+            res.errorMessage = "Failed to replace archive; rolled back original from .bak.";
+            break;
+        }
+        if (!origMotw.empty()) {
+            MotwUtil::WriteRawMotw(req.archivePath, origMotw);
+        }
+        fs::remove(bakPath, ec);
+
+        res.ok = true;
+        res.code = "OK";
+        res.entryCount = static_cast<uint32_t>(plan.size());
+        res.archiveBytes = fs::file_size(req.archivePath, ec);
+        goto cleanup;
+    }
+
+    if (!res.ok && res.code == "OK" && sawBadPwd) {
+        res.code = "ERR_BAD_PASSWORD";
+        res.errorMessage = "Password required or incorrect.";
+    }
+
+cleanup:
+    for (auto& a : attempts) {
+        if (a.has_value()) WipeString(*a);
+    }
+    return res;
 }
 
 TestResult SevenZipEngine::Test(
@@ -2562,8 +3341,9 @@ TestResult SevenZipEngine::Test(
             res.errorMessage = "Failed to instantiate handler.";
             break;
         }
-        FileInStream* stream = nullptr;
-        if (!FileInStream::Open(archivePath, &stream)) {
+        szabi::IInStream* stream = nullptr;
+        bool isMv = false;
+        if (!OpenArchiveInStream(archivePath, &stream, isMv)) {
             arc->Release();
             res.code = "ERR_FILE_NOT_FOUND";
             res.errorMessage = "Cannot open archive.";

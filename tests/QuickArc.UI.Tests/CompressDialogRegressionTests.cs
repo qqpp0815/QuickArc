@@ -14,6 +14,7 @@ public sealed class CompressDialogRegressionTests
         string? initialOut = null;
         string? after7zOut = null;
         string? afterTzstOut = null;
+        int formatCount = 0;
         bool closedAfterCancel = false;
 
         var thread = new Thread(() =>
@@ -39,6 +40,7 @@ public sealed class CompressDialogRegressionTests
                 {
                     var dlg = new CompressDialog(new[] { sample });
                     initialOut = dlg.CurrentOutputPath;
+                    formatCount = dlg.FormatCount;
 
                     var fmtCombo = (ComboBox)dlg.FindName("FormatCombo")!;
                     fmtCombo.SelectedIndex = 1; // 7z
@@ -65,6 +67,7 @@ public sealed class CompressDialogRegressionTests
         thread.Join();
 
         Assert.Null(captured);
+        Assert.Equal(10, formatCount);
         Assert.NotNull(initialOut);
         Assert.EndsWith(".zip", initialOut, StringComparison.OrdinalIgnoreCase);
         Assert.EndsWith(".7z", after7zOut, StringComparison.OrdinalIgnoreCase);

@@ -8,6 +8,9 @@ public sealed class AppSettings
     public bool OpenFolderAfterExtract { get; set; } = false;
     public string LastCreateFormat { get; set; } = "zip";
     public string LastCreateLevel { get; set; } = "normal";
+    public string LastZipEncryption { get; set; } = "zipcrypto";
+    public bool LastSolid { get; set; } = true;
+    public string ConflictPolicy { get; set; } = "overwrite"; // overwrite | skip | rename
     public string Theme { get; set; } = "system"; // system | light | dark
 
     public static string DefaultPath => Path.Combine(

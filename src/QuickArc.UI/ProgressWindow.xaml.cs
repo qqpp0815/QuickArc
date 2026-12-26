@@ -65,6 +65,7 @@ public partial class ProgressWindow : Window
     {
         await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
         var progress = CreateProgressReporter();
+        string conflict = string.IsNullOrWhiteSpace(App.Settings.ConflictPolicy) ? "overwrite" : App.Settings.ConflictPolicy;
 
         try
         {
@@ -75,7 +76,7 @@ public partial class ProgressWindow : Window
                 _sw.Restart();
                 var candidates = App.Settings.PasswordVaultEnabled ? App.Vault.GetCandidates() : new List<string>();
 
-                var res = await client.ExtractAsync(archivePath, destDir, mode, null, "overwrite", candidates, true, false, progress, _cts.Token);
+                var res = await client.ExtractAsync(archivePath, destDir, mode, null, conflict, candidates, true, false, progress, _cts.Token);
 
                 while (!res.Ok && res.Code == "ERR_BAD_PASSWORD" && !_cts.IsCancellationRequested)
                 {
@@ -86,7 +87,7 @@ public partial class ProgressWindow : Window
                         App.Vault.AddOrTouch(pwdDlg.Password, Path.GetFileName(archivePath));
                     }
                     _sw.Restart();
-                    res = await client.ExtractAsync(archivePath, destDir, mode, null, "overwrite", new[] { pwdDlg.Password }, true, false, progress, _cts.Token);
+                    res = await client.ExtractAsync(archivePath, destDir, mode, null, conflict, new[] { pwdDlg.Password }, true, false, progress, _cts.Token);
                 }
 
                 if (!res.Ok)
@@ -118,19 +119,57 @@ public partial class ProgressWindow : Window
         await RunCreateAsync("zip", outPath, inputPaths, "fast", null, false);
     }
 
-    public async Task RunCreateAsync(string format, string outputPath, IReadOnlyList<string> inputPaths, string level, string? password, bool encryptHeaders)
+    public async Task RunCreateAsync(
+        string format,
+        string outputPath,
+        IReadOnlyList<string> inputPaths,
+        string level,
+        string? password,
+        bool encryptHeaders,
+        ulong volumeSizeBytes = 0,
+        string zipEncryption = "zipcrypto",
+        bool solid = true,
+        uint threadCount = 0,
+        bool verifyAfter = false,
+        bool recycleSourceAfter = false)
     {
         await using var client = new ArchiveHelperClient(App.Runtime.ArchiveHelperExe);
         var progress = CreateProgressReporter();
 
-        StatusText.Text = $"正在压缩：{Path.GetFileName(outputPath)}";
+        StatusText.Text = volumeSizeBytes > 0
+            ? $"正在分卷压缩：{Path.GetFileName(outputPath)}"
+            : $"正在压缩：{Path.GetFileName(outputPath)}";
         try
         {
-            var res = await client.CreateAsync(format, outputPath, inputPaths, level, password, encryptHeaders, progress, _cts.Token);
+            var res = await client.CreateAsync(
+                format, outputPath, inputPaths, level, password, encryptHeaders,
+                progress, _cts.Token, volumeSizeBytes, zipEncryption, solid, threadCount);
             if (!res.Ok)
             {
                 TaskbarProgress.ProgressState = TaskbarItemProgressState.Error;
                 MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "QuickArc 压缩失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            string finalArchive = res.Data?.OutputPath ?? outputPath;
+            if (verifyAfter && !_cts.IsCancellationRequested)
+            {
+                StatusText.Text = "正在校验完整性…";
+                _sw.Restart();
+                var pwds = string.IsNullOrEmpty(password) ? null : new[] { password };
+                var testRes = await client.TestAsync(finalArchive, pwds, progress, _cts.Token);
+                if (!testRes.Ok || testRes.Data?.Passed != true)
+                {
+                    TaskbarProgress.ProgressState = TaskbarItemProgressState.Error;
+                    MessageBox.Show($"压缩包已生成但完整性校验未通过：{testRes.Code}\n{testRes.ErrorMessage}", "校验警告", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
+            if (recycleSourceAfter && !_cts.IsCancellationRequested)
+            {
+                StatusText.Text = "正在将源文件移入回收站…";
+                RecycleBinHelper.MoveToRecycleBin(inputPaths);
             }
         }
         catch (Exception ex)

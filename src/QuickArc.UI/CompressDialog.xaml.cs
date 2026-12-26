@@ -305,6 +305,27 @@ public partial class CompressDialog : Window
         uint threads = SelectedThreadCount;
         bool verifyAfter = VerifyAfterCheck.IsChecked == true;
         bool recycleAfter = RecycleSourceCheck.IsChecked == true;
+        bool isSplit = volumeBytes > 0;
+        bool targetExists = isSplit ? File.Exists(outPath + ".001") : File.Exists(outPath);
+        if (targetExists)
+        {
+            string renamedPath = SmartExtractPlanner.MakeUniqueArchivePath(outPath, isSplit);
+            var choice = PromptExistingArchiveConflict(outPath, renamedPath, isSplit);
+            if (choice == ConflictChoice.Cancel)
+            {
+                return;
+            }
+            if (choice == ConflictChoice.AutoRename)
+            {
+                outPath = renamedPath;
+                OutputBox.Text = outPath;
+            }
+            else if (choice == ConflictChoice.Overwrite && isSplit)
+            {
+                CleanupExistingSplitSequence(outPath);
+            }
+        }
+
         string rawPwd = _showPwd ? PwdVisibleBox.Text : PwdBox.Password;
         string? pwd = string.IsNullOrEmpty(rawPwd) ? null : rawPwd;
         bool encHeaders = EncryptHeadersCheck.IsChecked == true;
@@ -321,5 +342,80 @@ public partial class CompressDialog : Window
         WindowHelper.BringToFront(prog);
         await prog.RunCreateAsync(fmt, outPath, _inputs, lvl, pwd, encHeaders, volumeBytes, zipEnc, solid, threads, verifyAfter, recycleAfter);
         Close();
+    }
+
+    private enum ConflictChoice { Cancel, Overwrite, AutoRename }
+
+    private ConflictChoice PromptExistingArchiveConflict(string existingPath, string renamedPath, bool isSplit)
+    {
+        var result = ConflictChoice.Cancel;
+        string existingName = Path.GetFileName(existingPath) + (isSplit ? ".001" : "");
+        string renamedName = Path.GetFileName(renamedPath) + (isSplit ? ".001" : "");
+
+        var dlg = new Window
+        {
+            Owner = this,
+            Title = "目标压缩包已存在",
+            Width = 460,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize
+        };
+        dlg.SetResourceReference(BackgroundProperty, "BgCanvas");
+        ThemeManager.RegisterWindow(dlg);
+
+        var root = new StackPanel { Margin = new Thickness(22) };
+        var titleBlock = new TextBlock
+        {
+            Text = $"目标文件「{existingName}」已存在",
+            FontSize = 14.5,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        titleBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+
+        var descBlock = new TextBlock
+        {
+            Text = $"请选择如何处理：覆盖会替换原{(isSplit ? "分卷序列" : "压缩包")}，自动改名将保留原文件并生成「{renamedName}」。",
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 18)
+        };
+        descBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
+
+        var btnRow = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+        var cancelBtn = new Button { Content = "取消", Width = 78, Margin = new Thickness(0, 0, 8, 0), IsCancel = true };
+        cancelBtn.SetResourceReference(StyleProperty, "ModernBtn");
+        cancelBtn.Click += (_, _) => { result = ConflictChoice.Cancel; dlg.Close(); };
+
+        var overwriteBtn = new Button { Content = "覆盖原文件", Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(0, 0, 8, 0) };
+        overwriteBtn.SetResourceReference(StyleProperty, "ModernBtn");
+        overwriteBtn.Click += (_, _) => { result = ConflictChoice.Overwrite; dlg.Close(); };
+
+        var renameBtn = new Button { Content = $"自动改名为 {Path.GetFileName(renamedPath)}", Padding = new Thickness(14, 7, 14, 7), IsDefault = true };
+        renameBtn.SetResourceReference(StyleProperty, "PrimaryBtn");
+        renameBtn.Click += (_, _) => { result = ConflictChoice.AutoRename; dlg.Close(); };
+
+        btnRow.Children.Add(cancelBtn);
+        btnRow.Children.Add(overwriteBtn);
+        btnRow.Children.Add(renameBtn);
+
+        root.Children.Add(titleBlock);
+        root.Children.Add(descBlock);
+        root.Children.Add(btnRow);
+        dlg.Content = root;
+        dlg.ShowDialog();
+        return result;
+    }
+
+    private static void CleanupExistingSplitSequence(string basePath)
+    {
+        for (int i = 1; i <= 9999; i++)
+        {
+            string part = $"{basePath}.{i:D3}";
+            if (!File.Exists(part)) break;
+            try { File.Delete(part); } catch { break; }
+        }
     }
 }

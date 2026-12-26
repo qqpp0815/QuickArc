@@ -115,7 +115,8 @@ public partial class ProgressWindow : Window
 
     public async Task RunQuickZipAsync(IReadOnlyList<string> inputPaths)
     {
-        string outPath = SmartExtractPlanner.SuggestArchiveOutputPath(inputPaths, "zip");
+        string desired = SmartExtractPlanner.SuggestArchiveOutputPath(inputPaths, "zip");
+        string outPath = SmartExtractPlanner.MakeUniqueArchivePath(desired);
         await RunCreateAsync("zip", outPath, inputPaths, "fast", null, false);
     }
 

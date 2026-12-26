@@ -33,6 +33,39 @@ public static class SmartExtractPlanner
         return Path.Combine(parent, baseName + ext);
     }
 
+    public static string MakeUniqueArchivePath(string desiredPath, bool isSplitVolume = false)
+    {
+        if (string.IsNullOrWhiteSpace(desiredPath)) return desiredPath;
+
+        bool ExistsAt(string path) => isSplitVolume ? File.Exists(path + ".001") : File.Exists(path);
+        if (!ExistsAt(desiredPath)) return desiredPath;
+
+        string dir = Path.GetDirectoryName(desiredPath) ?? "";
+        string fileName = Path.GetFileName(desiredPath);
+        string[] compoundExts = { ".tar.zst", ".tar.gz", ".tar.xz", ".tar.bz2" };
+        string stem;
+        string ext;
+        string? matchedCompound = compoundExts.FirstOrDefault(e =>
+            fileName.EndsWith(e, StringComparison.OrdinalIgnoreCase) && fileName.Length > e.Length);
+        if (matchedCompound is not null)
+        {
+            ext = fileName[^matchedCompound.Length..];
+            stem = fileName[..^matchedCompound.Length];
+        }
+        else
+        {
+            ext = Path.GetExtension(fileName);
+            stem = Path.GetFileNameWithoutExtension(fileName);
+        }
+
+        for (int i = 1; i < 10000; i++)
+        {
+            string candidate = Path.Combine(dir, $"{stem} ({i}){ext}");
+            if (!ExistsAt(candidate)) return candidate;
+        }
+        return desiredPath;
+    }
+
     public static List<string> ReadAndDeleteTargetsFile(string targetsFilePath)
     {
         if (string.IsNullOrWhiteSpace(targetsFilePath) || !File.Exists(targetsFilePath))

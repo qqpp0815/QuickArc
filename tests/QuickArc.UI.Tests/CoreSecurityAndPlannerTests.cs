@@ -168,4 +168,37 @@ public sealed class CoreSecurityAndPlannerTests
         var uniqueProgIds = FileAssociationRegistrar.AllFormats.Select(f => f.ProgId).Distinct().Count();
         Assert.Equal(FileAssociationRegistrar.AllFormats.Count, uniqueProgIds);
     }
+
+    [Fact]
+    public void MakeUniqueArchivePath_IncrementsSimpleCompoundAndSplitPaths()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), $"qa_uniq_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            // Free path stays unchanged
+            string freeZip = Path.Combine(tmp, "fresh.zip");
+            Assert.Equal(freeZip, SmartExtractPlanner.MakeUniqueArchivePath(freeZip));
+
+            // Simple .zip increments past existing (1)
+            string baseZip = Path.Combine(tmp, "src.zip");
+            File.WriteAllText(baseZip, "old");
+            File.WriteAllText(Path.Combine(tmp, "src (1).zip"), "old1");
+            Assert.Equal(Path.Combine(tmp, "src (2).zip"), SmartExtractPlanner.MakeUniqueArchivePath(baseZip));
+
+            // Compound .tar.zst keeps compound extension intact
+            string baseTzst = Path.Combine(tmp, "bundle.tar.zst");
+            File.WriteAllText(baseTzst, "old");
+            Assert.Equal(Path.Combine(tmp, "bundle (1).tar.zst"), SmartExtractPlanner.MakeUniqueArchivePath(baseTzst));
+
+            // Split volume checks .001
+            string base7z = Path.Combine(tmp, "pkg.7z");
+            File.WriteAllText(base7z + ".001", "part1");
+            Assert.Equal(Path.Combine(tmp, "pkg (1).7z"), SmartExtractPlanner.MakeUniqueArchivePath(base7z, isSplitVolume: true));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
 }

@@ -1,7 +1,7 @@
 # QuickArc 总体架构文档
 
-> **依据**：圆桌决议书 `C:\Users\52249\.orca\roundtable\decisions\20261225-对标WinRAR解压缩软件.md`（**D1=A 已拍板**，**P0 门禁 PASS**）
-> **项目代号**：`QuickArc` | **仓库路径**：`E:\workplace\antigravity\quickarc` | **定位**：个人自用起步（预留商业签名分发槽）
+> **依据**：架构决策记录（**D1=A 已拍板**，**P0 门禁 PASS**：RAR 只读解码，打包使用 zip/7z/zst/tar.*）
+> **项目代号**：`QuickArc` | **定位**：个人自用起步（预留商业签名分发槽）
 
 ---
 
@@ -19,7 +19,7 @@
 ## 2. 三模块隔离架构
 
 ```text
-E:\workplace\antigravity\quickarc\
+quickarc/
 ├── docs/
 │   ├── ARCHITECTURE.md         # 本文件：总体架构、分期边界、2 周止损线、工具链基线
 │   ├── IPC_CONTRACT.md         # QuickArc.UI ↔ ArchiveHelper 命名管道契约

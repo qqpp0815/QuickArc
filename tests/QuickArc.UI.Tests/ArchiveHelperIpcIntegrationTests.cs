@@ -8,12 +8,21 @@ public sealed class ArchiveHelperIpcIntegrationTests
 {
     private static string? FindHelperExe()
     {
-        string[] candidates =
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
         {
-            @"E:\workplace\antigravity\quickarc\dist\QuickArc\ArchiveHelper.exe",
-            @"E:\workplace\antigravity\quickarc\build\native\src\ArchiveHelper\ArchiveHelper.exe",
-        };
-        return candidates.FirstOrDefault(File.Exists);
+            if (File.Exists(Path.Combine(dir.FullName, "CMakeLists.txt")))
+            {
+                string[] candidates =
+                {
+                    Path.Combine(dir.FullName, "dist", "QuickArc", "ArchiveHelper.exe"),
+                    Path.Combine(dir.FullName, "build", "native", "src", "ArchiveHelper", "ArchiveHelper.exe"),
+                };
+                return candidates.FirstOrDefault(File.Exists);
+            }
+            dir = dir.Parent;
+        }
+        return null;
     }
 
     [Fact]

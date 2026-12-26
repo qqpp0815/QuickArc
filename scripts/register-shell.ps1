@@ -2,10 +2,13 @@
     [ValidateSet("Classic", "Win11Dev")]
     [string]$Mode = "Classic",
     [switch]$Unregister,
-    [string]$ExePath = "E:\workplace\antigravity\quickarc\dist\QuickArc.exe"
+    [string]$ExePath = ""
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($ExePath)) {
+    $ExePath = Join-Path (Split-Path $PSScriptRoot -Parent) "dist\QuickArc.exe"
+}
 $clsidClassic = "{E7B42A10-8C9E-4F12-9A3B-5C6D7E8F9001}"
 
 if ($Unregister) {

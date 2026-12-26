@@ -11,6 +11,7 @@ add_library(QuickArcShellExt SHARED
     ExplorerCommand.cpp
     dllmain.cpp
     QuickArcShellExt.def
+    QuickArcIcons.rc
 )
 
 target_link_libraries(QuickArcShellExt PRIVATE

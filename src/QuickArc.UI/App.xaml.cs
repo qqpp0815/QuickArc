@@ -86,6 +86,27 @@ public partial class App : Application
                 return;
             }
 
+            if (action == "associate-files")
+            {
+                string exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "QuickArc.exe");
+                var exts = targets.Count > 0 ? targets : FileAssociationRegistrar.DefaultExtensions;
+                var res = FileAssociationRegistrar.Register(exePath, Runtime.ShellExtDll, exts);
+                try
+                {
+                    string logPath = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "QuickArc", "logs", "assoc.log");
+                    Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+                    File.WriteAllText(logPath,
+                        $"Registered: {string.Join(", ", res.Registered)}\n" +
+                        $"CleanedDeadUserChoice: {string.Join(", ", res.CleanedDeadUserChoice)}\n" +
+                        $"LockedByWindows: {string.Join(", ", res.LockedByWindows)}\n");
+                }
+                catch { }
+                Shutdown(0);
+                return;
+            }
+
             var main = new MainWindow(targets.FirstOrDefault());
             main.Show();
             WindowHelper.BringToFront(main);

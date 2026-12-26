@@ -70,6 +70,12 @@ public partial class MainWindow : Window
         bool reg = ShellMenuRegistrar.IsClassicRegistered();
         ShellStatusDot.Fill = (Brush)FindResource(reg ? "BadgeSuccessDot" : "TextMuted");
         ShellMenuBtn.ToolTip = reg ? "右键菜单已启用（点击卸载）" : "点击为当前用户启用右键菜单（免管理员）";
+
+        var assocCount = FileAssociationRegistrar.GetRegisteredExtensions().Count;
+        AssocStatusDot.Fill = (Brush)FindResource(assocCount > 0 ? "BadgeSuccessDot" : "TextMuted");
+        FileAssocBtn.ToolTip = assocCount > 0
+            ? $"已关联 {assocCount} 种压缩格式并启用彩色图标"
+            : "一键关联压缩包格式并恢复彩色图标（免管理员）";
     }
 
     private async Task OpenArchiveAsync(string path)
@@ -451,6 +457,16 @@ public partial class MainWindow : Window
     }
 
     private void Vault_Click(object sender, RoutedEventArgs e) => new PasswordVaultDialog { Owner = this }.ShowDialog();
+
+    private void FileAssoc_Click(object sender, RoutedEventArgs e)
+    {
+        new FileAssociationDialog { Owner = this }.ShowDialog();
+        UpdateShellMenuDot();
+        if (FileAssociationRegistrar.IsAnyRegistered())
+        {
+            StatusText.Text = $"已关联 {FileAssociationRegistrar.GetRegisteredExtensions().Count} 种压缩格式（彩色图标已刷新）";
+        }
+    }
 
     private void ShellMenu_Click(object sender, RoutedEventArgs e)
     {

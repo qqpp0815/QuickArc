@@ -47,6 +47,7 @@ public static class RuntimeBootstrapper
                 if (!string.IsNullOrEmpty(currentExe))
                 {
                     ShellMenuRegistrar.SyncIfRegistered(paths.ShellExtDll, currentExe);
+                    FileAssociationRegistrar.SyncIfRegistered(currentExe, paths.ShellExtDll);
                 }
                 return paths;
             }

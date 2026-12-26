@@ -151,4 +151,21 @@ public sealed class CoreSecurityAndPlannerTests
             if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
         }
     }
+
+    [Fact]
+    public void FileAssociationRegistrar_MapsFormatsToUniqueProgIdsAndIcons()
+    {
+        Assert.True(FileAssociationRegistrar.AllFormats.Count >= 12);
+        Assert.Equal(101, FileAssociationRegistrar.FindFormat(".zip")!.IconResourceId);
+        Assert.Equal(102, FileAssociationRegistrar.FindFormat("7z")!.IconResourceId);
+        Assert.Equal(103, FileAssociationRegistrar.FindFormat(".RAR")!.IconResourceId);
+        Assert.Equal(104, FileAssociationRegistrar.FindFormat(".zst")!.IconResourceId);
+        Assert.Equal(105, FileAssociationRegistrar.FindFormat(".tar")!.IconResourceId);
+        Assert.Equal(106, FileAssociationRegistrar.FindFormat(".iso")!.IconResourceId);
+        Assert.Contains(".zip", FileAssociationRegistrar.DefaultExtensions);
+        Assert.DoesNotContain(".iso", FileAssociationRegistrar.DefaultExtensions);
+
+        var uniqueProgIds = FileAssociationRegistrar.AllFormats.Select(f => f.ProgId).Distinct().Count();
+        Assert.Equal(FileAssociationRegistrar.AllFormats.Count, uniqueProgIds);
+    }
 }

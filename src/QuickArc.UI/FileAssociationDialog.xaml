@@ -1,0 +1,50 @@
+<Window x:Class="QuickArc.UI.FileAssociationDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="文件关联与压缩包图标" Width="490" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{DynamicResource BgCanvas}">
+  <StackPanel Margin="22">
+    <TextBlock Text="选择由 QuickArc 默认打开并显示彩色图标的格式：" FontWeight="SemiBold"
+               FontSize="13.5" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,6"/>
+    <TextBlock Text="仅写入当前用户（HKCU），无需管理员权限；RAR/ISO 为只读浏览，卸载 NanaZip/Bandizip 后可一键恢复图标。"
+               FontSize="11.5" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
+
+    <Border Background="{DynamicResource BgSurface}" BorderBrush="{DynamicResource BorderSubtle}"
+            BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,12">
+      <ItemsControl x:Name="ExtList">
+        <ItemsControl.ItemsPanel>
+          <ItemsPanelTemplate>
+            <UniformGrid Columns="3"/>
+          </ItemsPanelTemplate>
+        </ItemsControl.ItemsPanel>
+        <ItemsControl.ItemTemplate>
+          <DataTemplate>
+            <CheckBox Content="{Binding Display}" IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                      Margin="4,6" FontWeight="Medium"/>
+          </DataTemplate>
+        </ItemsControl.ItemTemplate>
+      </ItemsControl>
+    </Border>
+
+    <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+      <Button Style="{StaticResource ModernBtn}" Content="全选常用" Padding="10,5" Margin="0,0,8,0" Click="SelectDefault_Click"/>
+      <Button Style="{StaticResource ModernBtn}" Content="取消全选" Padding="10,5" Click="ClearAll_Click"/>
+    </StackPanel>
+
+    <Border x:Name="HintBanner" Visibility="Collapsed" Background="{DynamicResource BadgeWarnBg}"
+            BorderBrush="{DynamicResource BadgeWarnBorder}" BorderThickness="1" CornerRadius="8"
+            Padding="12,9" Margin="0,0,0,14">
+      <StackPanel>
+        <TextBlock x:Name="HintText" Foreground="{DynamicResource BadgeWarnFg}" FontSize="12" TextWrapping="Wrap"/>
+        <Button Style="{StaticResource ModernBtn}" Content="打开系统默认应用设置…" Padding="10,5" Margin="0,8,0,0"
+                HorizontalAlignment="Left" Click="OpenSettings_Click"/>
+      </StackPanel>
+    </Border>
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button Style="{StaticResource ModernBtn}" Content="取消" Width="80" Margin="0,0,10,0" IsCancel="True" Click="Cancel_Click"/>
+      <Button Style="{StaticResource PrimaryBtn}" Content="应用并刷新图标" Width="136" IsDefault="True" Click="Apply_Click"/>
+    </StackPanel>
+  </StackPanel>
+</Window>

@@ -33,7 +33,7 @@
   <Applications>
     <Application
       Id="QuickArcApp"
-      Executable="QuickArc.UI.exe"
+      Executable="ArchiveHelper.exe"
       uap10:TrustLevel="mediumIL"
       uap10:RuntimeBehavior="win32App">
       <uap:VisualElements
@@ -71,5 +71,6 @@
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
   </Capabilities>
 </Package>

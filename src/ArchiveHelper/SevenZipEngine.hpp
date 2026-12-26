@@ -2,6 +2,7 @@
 
 #include "IArchiveEngine.hpp"
 #include "SevenZipAbi.hpp"
+#include "UnRarFallback.hpp"
 
 #include <windows.h>
 #include <string>
@@ -80,6 +81,7 @@ private:
     szabi::FnGetHandlerProperty2 getHandlerProperty2_ = nullptr;
     std::vector<FormatDescriptor> formats_;
     std::string loadError_;
+    UnRarFallback unRarFallback_;
 };
 
 } // namespace quickarc

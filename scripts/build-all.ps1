@@ -1,6 +1,8 @@
 param(
     [switch]$Clean,
-    [switch]$SelfContained
+    [switch]$SelfContained,
+    [string]$OutputDir = "",
+    [string]$OutputName = "QuickArc.exe"
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,7 +10,7 @@ $root = Split-Path $PSScriptRoot -Parent
 $nativeBuild = Join-Path $root "build\native"
 $payloadDir = Join-Path $root "src\QuickArc.UI\EmbeddedPayloads"
 $publishTmp = Join-Path $root "build\publish"
-$dist = Join-Path $root "dist"
+$dist = if ([string]::IsNullOrWhiteSpace($OutputDir)) { Join-Path $root "dist" } else { $OutputDir }
 $dotnet = "C:\Program Files\dotnet\dotnet.exe"
 $vcvars = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 
@@ -56,16 +58,18 @@ $pubArgs = @(
 )
 if ($SelfContained) {
     $pubArgs += "-p:EnableCompressionInSingleFile=true"
+    $pubArgs += "-p:IncludeNativeLibrariesForSelfExtract=true"
 }
 & $dotnet @pubArgs
 if ($LASTEXITCODE -ne 0) { throw ".NET 8 single-file publish failed." }
 
-Write-Output "=== [4/4] Staging single executable into dist\QuickArc.exe ==="
+Write-Output "=== [4/4] Staging single executable into $dist\$OutputName ==="
 if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $exeSrc = Join-Path $publishTmp "QuickArc.exe"
 if (-not (Test-Path $exeSrc)) { throw "Expected single-file output missing: $exeSrc" }
-Copy-Item $exeSrc (Join-Path $dist "QuickArc.exe") -Force
+$exeDst = Join-Path $dist $OutputName
+Copy-Item $exeSrc $exeDst -Force
 
-$final = Get-Item (Join-Path $dist "QuickArc.exe")
+$final = Get-Item $exeDst
 Write-Output "BUILD OK -> $($final.FullName) ($([math]::Round($final.Length / 1MB, 2)) MB)"

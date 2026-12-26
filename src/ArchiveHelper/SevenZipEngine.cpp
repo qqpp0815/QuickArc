@@ -1982,6 +1982,10 @@ ProbeResult SevenZipEngine::Probe(const std::wstring& archivePath) {
         }
     }
 
+    if (UnRarFallback::IsRarExtension(archivePath) && unRarFallback_.IsAvailable()) {
+        return unRarFallback_.Probe(archivePath);
+    }
+
     res.code = "ERR_FORMAT_UNSUPPORTED";
     res.errorMessage = "Unsupported or corrupted archive format.";
     return res;
@@ -2077,6 +2081,9 @@ ListResult SevenZipEngine::List(const std::wstring& archivePath, const std::vect
     if (sawPasswordError) {
         res.code = "ERR_BAD_PASSWORD";
         res.errorMessage = "Archive headers require a valid password.";
+    } else if (UnRarFallback::IsRarExtension(archivePath) && unRarFallback_.IsAvailable()) {
+        for (auto& a : attempts) { if (a.has_value()) WipeString(*a); }
+        return unRarFallback_.List(archivePath, passwords);
     } else {
         res.code = "ERR_FORMAT_UNSUPPORTED";
         res.errorMessage = "Unsupported or corrupted archive format.";
@@ -2446,6 +2453,11 @@ ExtractResult SevenZipEngine::ExtractInternal(
 cleanup:
     for (auto& a : attempts) {
         if (a.has_value()) WipeString(*a);
+    }
+    if (!res.ok && allowCompoundUnwrap &&
+        (res.code == "ERR_FORMAT_UNSUPPORTED" || res.code == "ERR_ARCHIVE_CORRUPT" || res.code == "ERR_ENGINE_CRASH") &&
+        UnRarFallback::IsRarExtension(req.archivePath) && unRarFallback_.IsAvailable()) {
+        return unRarFallback_.Extract(req, progress, cancelFlag);
     }
     return res;
 }
@@ -3402,6 +3414,11 @@ TestResult SevenZipEngine::Test(
 cleanup:
     for (auto& a : attempts) {
         if (a.has_value()) WipeString(*a);
+    }
+    if (!res.ok &&
+        (res.code == "ERR_FORMAT_UNSUPPORTED" || res.code == "ERR_ARCHIVE_CORRUPT" || res.code == "ERR_ENGINE_CRASH") &&
+        UnRarFallback::IsRarExtension(archivePath) && unRarFallback_.IsAvailable()) {
+        return unRarFallback_.Test(archivePath, passwords, progress, cancelFlag);
     }
     return res;
 }

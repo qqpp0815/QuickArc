@@ -1,6 +1,7 @@
 add_library(ArchiveHelperCore STATIC
     PathSanitizer.cpp
     MotwUtil.cpp
+    UnRarFallback.cpp
     SevenZipEngine.cpp
     NamedPipeServer.cpp
 )

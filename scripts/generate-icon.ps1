@@ -256,3 +256,17 @@ foreach ($spec in $arcSpecs) {
     Write-IcoFromFrames $out $frames
     Write-Output "Generated archive icon: $out ($([math]::Round((Get-Item $out).Length / 1KB, 1)) KB)"
 }
+
+# 3. MSIX Sparse Package Logo Assets (for Win11 first-level right-click menu)
+$msixAssetsDir = Join-Path $root "packaging\SparsePackage\Assets"
+New-Item -ItemType Directory -Force -Path $msixAssetsDir | Out-Null
+foreach ($logo in @(
+    @{ Name="StoreLogo.png"; Size=50 },
+    @{ Name="Square44x44Logo.png"; Size=44 },
+    @{ Name="Square150x150Logo.png"; Size=150 }
+)) {
+    $pngBytes = Render-AppIconPng $logo.Size
+    $dst = Join-Path $msixAssetsDir $logo.Name
+    [System.IO.File]::WriteAllBytes($dst, $pngBytes)
+    Write-Output "Generated MSIX asset: $dst ($($logo.Size)x$($logo.Size))"
+}

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 
 namespace QuickArc.Core;
@@ -27,6 +28,11 @@ public static class FileAssociationRegistrar
 
     [DllImport("shell32.dll")]
     private static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
+    [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+    private static extern int AssocQueryStringW(uint flags, int str, string pszAssoc, string? pszExtra, StringBuilder pszOut, ref uint pcchOut);
+
+    private const int ASSOCSTR_DEFAULTICON = 15;
 
     public static readonly IReadOnlyList<ArchiveFormatAssociation> AllFormats =
     [
@@ -140,7 +146,42 @@ public static class FileAssociationRegistrar
         }
 
         NotifyShellIconsChanged();
+
+        // Verify what Windows Explorer actually resolves for each registered extension.
+        // On Win11 24H2+, when competing handlers (e.g. CompressedFolder/wpmain) exist without a
+        // user-confirmed default, AssocQueryStringW falls back to shell32.dll until selected once in Settings.
+        foreach (var fmt in targetExts)
+        {
+            string resolved = QueryDefaultIcon(fmt.Extension);
+            bool pointsToQuickArc =
+                resolved.Contains("QuickArcShellExt.dll", StringComparison.OrdinalIgnoreCase) ||
+                resolved.Contains("QuickArc.exe", StringComparison.OrdinalIgnoreCase);
+            if (!pointsToQuickArc)
+            {
+                string note = $"{fmt.Extension}（需在系统默认应用中选择 QuickArc）";
+                if (!locked.Any(x => x.StartsWith(fmt.Extension, StringComparison.OrdinalIgnoreCase)))
+                {
+                    locked.Add(note);
+                }
+            }
+        }
+
         return new AssociationResult(registered, cleanedDead, locked);
+    }
+
+    public static string QueryDefaultIcon(string extension)
+    {
+        try
+        {
+            uint len = 512;
+            var sb = new StringBuilder((int)len);
+            int hr = AssocQueryStringW(0, ASSOCSTR_DEFAULTICON, extension, null, sb, ref len);
+            return hr == 0 ? sb.ToString() : "";
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private static void HandleOrphanedUserChoice(
@@ -149,44 +190,56 @@ public static class FileAssociationRegistrar
         List<string> locked)
     {
         string fileExtPath = $@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{fmt.Extension}";
-        string userChoicePath = fileExtPath + @"\UserChoice";
-        string? existingProgId;
+        bool anyCleaned = false;
 
-        using (var uc = Registry.CurrentUser.OpenSubKey(userChoicePath, writable: false))
+        // Classic key (Win10 / Win11 < 24H2) + Windows 11 24H2+ UserChoiceLatest\ProgId
+        foreach (var (keyName, progIdSubPath) in new[] { ("UserChoice", ""), ("UserChoiceLatest", @"\ProgId") })
         {
-            if (uc is null) return;
-            existingProgId = (uc.GetValue("ProgId") ?? uc.GetValue("Progid")) as string;
-        }
+            string fullPath = fileExtPath + @"\" + keyName + progIdSubPath;
+            string? existingProgId;
 
-        if (string.IsNullOrWhiteSpace(existingProgId)) return;
-        if (string.Equals(existingProgId, fmt.ProgId, StringComparison.OrdinalIgnoreCase)) return;
-
-        bool targetExists = false;
-        using (var check = Registry.ClassesRoot.OpenSubKey(existingProgId, writable: false))
-        {
-            targetExists = check is not null;
-        }
-
-        if (targetExists)
-        {
-            // Valid UserChoice owned by another installed app — respect it, list for user visibility.
-            locked.Add($"{fmt.Extension}（当前：{existingProgId}）");
-            return;
-        }
-
-        // Attempt standard HKCU delete ONLY for dead/orphaned ProgIDs (never touch ACLs/UCPD/hashes).
-        try
-        {
-            using var parent = Registry.CurrentUser.OpenSubKey(fileExtPath, writable: true);
-            if (parent is not null)
+            using (var uc = Registry.CurrentUser.OpenSubKey(fullPath, writable: false))
             {
-                parent.DeleteSubKey("UserChoice", throwOnMissingSubKey: false);
-                cleanedDead.Add(fmt.Extension);
+                if (uc is null) continue;
+                existingProgId = (uc.GetValue("ProgId") ?? uc.GetValue("Progid")) as string;
+            }
+
+            if (string.IsNullOrWhiteSpace(existingProgId)) continue;
+            if (string.Equals(existingProgId, fmt.ProgId, StringComparison.OrdinalIgnoreCase)) continue;
+
+            bool targetExists;
+            using (var check = Registry.ClassesRoot.OpenSubKey(existingProgId, writable: false))
+            {
+                targetExists = check is not null;
+            }
+
+            if (targetExists)
+            {
+                string msg = $"{fmt.Extension}（当前：{existingProgId}）";
+                if (!locked.Contains(msg)) locked.Add(msg);
+                continue;
+            }
+
+            // Attempt standard HKCU delete ONLY for dead/orphaned ProgIDs (never touch ACLs/UCPD/hashes).
+            try
+            {
+                using var parent = Registry.CurrentUser.OpenSubKey(fileExtPath, writable: true);
+                if (parent is not null)
+                {
+                    parent.DeleteSubKeyTree(keyName, throwOnMissingSubKey: false);
+                    anyCleaned = true;
+                }
+            }
+            catch
+            {
+                string msg = $"{fmt.Extension}（残留：{existingProgId}，被系统保护）";
+                if (!locked.Contains(msg)) locked.Add(msg);
             }
         }
-        catch
+
+        if (anyCleaned && !cleanedDead.Contains(fmt.Extension))
         {
-            locked.Add($"{fmt.Extension}（残留：{existingProgId}，被系统保护）");
+            cleanedDead.Add(fmt.Extension);
         }
     }
 

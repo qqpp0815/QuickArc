@@ -3,6 +3,7 @@
 #include "PathSanitizer.hpp"
 #include "SecureBuffer.hpp"
 #include "SevenZipEngine.hpp"
+#include "UnRarFallback.hpp"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -468,6 +469,18 @@ static void TestEngineEndToEnd() {
     mvUpd.deleteIndices.push_back(0);
     auto mvUpdRes = engine.Update(mvUpd, nullptr, cancel);
     CHECK(!mvUpdRes.ok && mvUpdRes.code == "ERR_FORMAT_READONLY", "Update refuses multi-volume archive");
+
+    // 12. Optional UnRAR.dll fallback slot safe initialization
+    CHECK(UnRarFallback::IsRarExtension(L"C:\\test\\a.rar"), "UnRarFallback detects .rar");
+    CHECK(UnRarFallback::IsRarExtension(L"C:\\test\\a.r00"), "UnRarFallback detects .r00");
+    CHECK(!UnRarFallback::IsRarExtension(L"C:\\test\\a.zip"), "UnRarFallback ignores .zip");
+    {
+        UnRarFallback fb;
+        if (!fb.IsAvailable()) {
+            auto pr = fb.Probe(L"C:\\missing.rar");
+            CHECK(!pr.ok && pr.code == "ERR_FORMAT_UNSUPPORTED", "UnRarFallback cleanly unavailable without DLL");
+        }
+    }
 
     fs::remove_all(tmp, ec);
     CoUninitialize();

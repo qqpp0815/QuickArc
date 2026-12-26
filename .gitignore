@@ -3,6 +3,7 @@ build/
 bin/
 obj/
 dist/
+dist-standalone/
 out/
 .vs/
 *.user

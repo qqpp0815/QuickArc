@@ -43,6 +43,9 @@ private:
     std::string HandleCreate(const std::string& reqId, const std::string& paramsJson);
     std::string HandleUpdate(const std::string& reqId, const std::string& paramsJson);
     std::string HandleTest(const std::string& reqId, const std::string& paramsJson);
+    std::string HandleSetComment(const std::string& reqId, const std::string& paramsJson);
+    std::string HandleRepairZip(const std::string& reqId, const std::string& paramsJson);
+    std::string HandleCreateSfx(const std::string& reqId, const std::string& paramsJson);
     std::string HandleCancel(const std::string& reqId, const std::string& paramsJson);
 
     std::wstring pipeName_;

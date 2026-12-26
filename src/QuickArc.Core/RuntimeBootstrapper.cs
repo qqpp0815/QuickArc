@@ -9,6 +9,7 @@ public sealed record RuntimePaths(
     string ArchiveHelperExe,
     string SevenZipDll,
     string ShellExtDll,
+    string SfxStubExe,
     string RuntimeDir,
     bool IsEmbeddedMode);
 
@@ -19,7 +20,8 @@ public static class RuntimeBootstrapper
     {
         "ArchiveHelper.exe",
         "7z.dll",
-        "QuickArcShellExt.dll"
+        "QuickArcShellExt.dll",
+        "QuickArcSfx.exe"
     };
 
     public static RuntimePaths EnsureReady(Assembly? resourceAssembly = null, string? runtimeBaseDir = null)
@@ -62,6 +64,7 @@ public static class RuntimeBootstrapper
             Path.Combine(fallbackDir, "ArchiveHelper.exe"),
             Path.Combine(fallbackDir, "7z.dll"),
             Path.Combine(fallbackDir, "QuickArcShellExt.dll"),
+            Path.Combine(fallbackDir, "QuickArcSfx.exe"),
             fallbackDir,
             IsEmbeddedMode: false);
     }
@@ -120,6 +123,7 @@ public static class RuntimeBootstrapper
             Path.Combine(versionDir, "ArchiveHelper.exe"),
             Path.Combine(versionDir, "7z.dll"),
             Path.Combine(versionDir, "QuickArcShellExt.dll"),
+            Path.Combine(versionDir, "QuickArcSfx.exe"),
             versionDir,
             IsEmbeddedMode: true);
     }

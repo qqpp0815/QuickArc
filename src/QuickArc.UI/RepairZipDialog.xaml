@@ -1,0 +1,49 @@
+<Window x:Class="QuickArc.UI.RepairZipDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="修复损坏的 ZIP 压缩包" Width="560" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        Background="{DynamicResource BgCanvas}">
+  <StackPanel Margin="22">
+    <TextBlock Text="扫描损坏或被截断的 ZIP 文件，自动重建中央目录并过滤不安全路径。"
+               FontSize="12.5" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,14"/>
+
+    <TextBlock Text="损坏的 ZIP 文件" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,5"/>
+    <Grid Margin="0,0,0,12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBox x:Name="SourceBox" Height="32" Margin="0,0,8,0"/>
+      <Button Grid.Column="1" Style="{StaticResource ModernBtn}" Content="浏览…" Padding="14,5" Click="BrowseSource_Click"/>
+    </Grid>
+
+    <TextBlock Text="修复后的输出文件" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,5"/>
+    <Grid Margin="0,0,0,14">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBox x:Name="OutputBox" Height="32" Margin="0,0,8,0"/>
+      <Button Grid.Column="1" Style="{StaticResource ModernBtn}" Content="浏览…" Padding="14,5" Click="BrowseOutput_Click"/>
+    </Grid>
+
+    <ProgressBar x:Name="RepairProgress" Height="10" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,6"/>
+    <TextBlock x:Name="StatusText" Text="就绪" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,12"/>
+
+    <Border x:Name="ResultCard" Visibility="Collapsed" Background="{DynamicResource BgSurface}"
+            BorderBrush="{DynamicResource BorderSubtle}" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,14">
+      <StackPanel>
+        <TextBlock x:Name="ResultSummaryText" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,4"/>
+        <TextBlock x:Name="ResultDetailText" FontSize="12" Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button x:Name="OpenFolderBtn" Style="{StaticResource ModernBtn}" Content="打开所在文件夹" Visibility="Collapsed" Margin="0,0,8,0" Click="OpenFolder_Click"/>
+      <Button x:Name="OpenRepairedBtn" Style="{StaticResource PrimaryBtn}" Content="打开修复后的包" Visibility="Collapsed" Margin="0,0,8,0" Click="OpenRepaired_Click"/>
+      <Button Style="{StaticResource ModernBtn}" Content="关闭" Width="80" Margin="0,0,8,0" IsCancel="True" Click="Close_Click"/>
+      <Button x:Name="StartBtn" Style="{StaticResource PrimaryBtn}" Content="开始修复" Width="108" IsDefault="True" Click="Start_Click"/>
+    </StackPanel>
+  </StackPanel>
+</Window>

@@ -9,7 +9,7 @@ public partial class App : Application
 {
     public static AppSettings Settings { get; private set; } = new();
     public static PasswordVault Vault { get; private set; } = new();
-    public static RuntimePaths Runtime { get; private set; } = new("", "", "", "", false);
+    public static RuntimePaths Runtime { get; private set; } = new("", "", "", "", "", false);
 
     private static string CrashLogPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -52,6 +52,29 @@ public partial class App : Application
                 ? SmartExtractPlanner.ReadAndDeleteTargetsFile(targetsFile)
                 : positional;
 
+            if (action == "extract-to")
+            {
+                if (targets.Count == 0) { Shutdown(0); return; }
+                var dlg = new Microsoft.Win32.OpenFolderDialog
+                {
+                    Title = targets.Count > 1
+                        ? $"选择批量解压目标文件夹（共 {targets.Count} 个压缩包）"
+                        : $"选择「{Path.GetFileName(targets[0])}」的解压目标文件夹",
+                    InitialDirectory = Path.GetDirectoryName(targets[0]) ?? Environment.CurrentDirectory
+                };
+                if (dlg.ShowDialog() != true) { Shutdown(0); return; }
+                var win = new ProgressWindow();
+                win.Show();
+                WindowHelper.BringToFront(win);
+                await win.RunExtractBatchAsync(targets, "smart", new BatchExtractOptions
+                {
+                    DestDirOverride = dlg.FolderName,
+                    ContinueOnError = targets.Count > 1,
+                    ShowSummaryWhenMultiple = targets.Count > 1
+                });
+                return;
+            }
+
             if (action is "smart-extract" or "extract-here" or "extract-to-folder")
             {
                 if (targets.Count == 0) { Shutdown(0); return; }
@@ -65,6 +88,14 @@ public partial class App : Application
                 win.Show();
                 WindowHelper.BringToFront(win);
                 await win.RunExtractBatchAsync(targets, mode);
+                return;
+            }
+
+            if (action == "batch-extract")
+            {
+                var dlg = new BatchExtractDialog(targets);
+                dlg.Show();
+                WindowHelper.BringToFront(dlg);
                 return;
             }
 

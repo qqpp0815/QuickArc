@@ -24,5 +24,8 @@
     <EmbeddedResource Include="EmbeddedPayloads\QuickArcShellExt.dll.gz">
       <LogicalName>QuickArc.Embedded.QuickArcShellExt.dll.gz</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="EmbeddedPayloads\QuickArcSfx.exe.gz">
+      <LogicalName>QuickArc.Embedded.QuickArcSfx.exe.gz</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 </Project>

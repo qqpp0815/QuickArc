@@ -35,6 +35,9 @@ public:
     CreateResult Create(const CreateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
     UpdateResult Update(const UpdateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
     TestResult Test(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
+    SetCommentResult SetComment(const std::wstring& archivePath, const std::wstring& comment) override;
+    RepairZipResult RepairZip(const RepairZipRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) override;
+    SfxCreateResult CreateSfx(const SfxCreateRequest& req) override;
 
 private:
     bool LoadDll(const std::wstring& dllPath);

@@ -72,6 +72,7 @@ namespace PropID {
     inline constexpr PROPID kSplitAfter = 17;
     inline constexpr PROPID kCRC = 19;
     inline constexpr PROPID kMethod = 22;
+    inline constexpr PROPID kComment = 28;
     inline constexpr PROPID kSymLink = 41;
     inline constexpr PROPID kHardLink = 42;
     inline constexpr PROPID kPosixAttrib = 53;

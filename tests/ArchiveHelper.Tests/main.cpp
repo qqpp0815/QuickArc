@@ -3,7 +3,9 @@
 #include "PathSanitizer.hpp"
 #include "SecureBuffer.hpp"
 #include "SevenZipEngine.hpp"
+#include "SfxExtractor.hpp"
 #include "UnRarFallback.hpp"
+#include "ZipTools.hpp"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -480,6 +482,218 @@ static void TestEngineEndToEnd() {
             auto pr = fb.Probe(L"C:\\missing.rar");
             CHECK(!pr.ok && pr.code == "ERR_FORMAT_UNSUPPORTED", "UnRarFallback cleanly unavailable without DLL");
         }
+    }
+
+    // 13. ZIP Archive Comments (Create, Probe, SetComment, MOTW preserved, Update preserved, 7z rejected)
+    {
+        fs::path cmtZip = tmp / "commented.zip";
+        CreateRequest cz;
+        cz.format = "zip";
+        cz.outputPath = cmtZip.wstring();
+        cz.inputPaths = { (tmp / "src_multi" / "a.txt").wstring() };
+        cz.comment = L"QuickArc 中文注释测试\r\n第二行内容";
+        auto czRes = engine.Create(cz, nullptr, cancel);
+        CHECK(czRes.ok, "Create ZIP with UTF-8 comment");
+        auto cp = engine.Probe(cmtZip.wstring());
+        CHECK(cp.ok && cp.comment == cz.comment, "Probe reads exact UTF-8 ZIP comment");
+
+        CHECK(MotwUtil::WriteSandboxMotw(cmtZip.wstring()), "Stamp MOTW on commented.zip");
+        auto sc = engine.SetComment(cmtZip.wstring(), L"更新后的注释 🚀");
+        CHECK(sc.ok, "SetComment updates ZIP comment");
+        auto cp2 = engine.Probe(cmtZip.wstring());
+        CHECK(cp2.ok && cp2.comment == L"更新后的注释 🚀", "Probe reads updated ZIP comment");
+        CHECK(MotwUtil::ReadMotw(cmtZip.wstring()).find("ZoneId=3") != std::string::npos, "MOTW preserved after SetComment");
+        CHECK(engine.Test(cmtZip.wstring(), {}, nullptr, cancel).passed, "ZIP passes Test after SetComment");
+
+        UpdateRequest uCmt;
+        uCmt.archivePath = cmtZip.wstring();
+        uCmt.addFiles.push_back({ (tmp / "src_multi" / "b.txt").wstring(), L"b.txt" });
+        CHECK(engine.Update(uCmt, nullptr, cancel).ok, "Update commented.zip succeeds");
+        auto cp3 = engine.Probe(cmtZip.wstring());
+        CHECK(cp3.ok && cp3.comment == L"更新后的注释 🚀", "Update preserves ZIP comment");
+
+        auto s7Cmt = engine.SetComment(c7z.outputPath, L"nope");
+        CHECK(!s7Cmt.ok && s7Cmt.code == "ERR_FORMAT_READONLY", "SetComment rejects 7z archive");
+    }
+
+    // 14. ZIP Repair (truncated archive, garbage prefix + Zip Slip skip, data-descriptor entries)
+    {
+        fs::path goodZip = tmp / "good_for_repair.zip";
+        CHECK(WriteRawZip(goodZip, {
+            { "first.txt", "alpha-payload-111", 0, 3 },
+            { "second.txt", "beta-payload-222", 0, 3 },
+            { "third.txt", "gamma-payload-333-cut-me", 0, 3 },
+        }), "Write good_for_repair.zip");
+
+        std::string raw;
+        {
+            std::ifstream inf(goodZip, std::ios::binary);
+            raw.assign((std::istreambuf_iterator<char>(inf)), std::istreambuf_iterator<char>());
+        }
+        // Chop off EOCD + CD + tail of 3rd file so only first 2 entries remain intact
+        fs::path truncZip = tmp / "truncated.zip";
+        {
+            size_t thirdPos = raw.find("gamma-payload");
+            std::ofstream outf(truncZip, std::ios::binary);
+            outf.write(raw.data(), static_cast<std::streamsize>(thirdPos + 5));
+        }
+        fs::path repairedTrunc = tmp / "repaired_trunc.zip";
+        RepairZipRequest rq1{ truncZip.wstring(), repairedTrunc.wstring() };
+        auto r1Rep = engine.RepairZip(rq1, nullptr, cancel);
+        CHECK(r1Rep.ok && r1Rep.recoveredCount == 2, "RepairZip recovers 2 intact entries from truncated ZIP");
+        CHECK(engine.Test(repairedTrunc.wstring(), {}, nullptr, cancel).passed, "Repaired truncated ZIP passes Test");
+        ExtractRequest re1; re1.archivePath = repairedTrunc.wstring(); re1.destDir = (tmp / "out_rep1").wstring(); re1.mode = "here";
+        CHECK(engine.Extract(re1, nullptr, cancel).ok, "Extract repaired truncated ZIP");
+        CHECK(fs::exists(tmp / "out_rep1" / "first.txt") && fs::exists(tmp / "out_rep1" / "second.txt"), "Both intact entries extracted");
+
+        // Garbage prefix + malicious ../evil.txt LFH
+        fs::path dirtyZip = tmp / "dirty_slip.zip";
+        CHECK(WriteRawZip(dirtyZip, {
+            { "safe.txt", "safe-content", 0, 3 },
+            { "../evil.txt", "bad-content", 0, 3 },
+        }), "Write dirty_slip.zip");
+        std::string dirtyRaw;
+        {
+            std::ifstream inf(dirtyZip, std::ios::binary);
+            dirtyRaw.assign((std::istreambuf_iterator<char>(inf)), std::istreambuf_iterator<char>());
+        }
+        {
+            std::ofstream outf(dirtyZip, std::ios::binary);
+            std::string junk(64, 'J');
+            outf.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+            outf.write(dirtyRaw.data(), static_cast<std::streamsize>(dirtyRaw.size() - 22)); // strip EOCD too
+        }
+        fs::path repairedDirty = tmp / "repaired_dirty.zip";
+        auto r2Rep = engine.RepairZip({ dirtyZip.wstring(), repairedDirty.wstring() }, nullptr, cancel);
+        CHECK(r2Rep.ok && r2Rep.recoveredCount == 1 && r2Rep.skippedCount >= 1, "RepairZip recovers safe entry and skips ../evil.txt");
+
+        // Data descriptor (flag bit 3) ZIP
+        fs::path ddZip = tmp / "data_desc.zip";
+        {
+            std::string body;
+            std::string name = "dd_file.txt";
+            std::string data = "descriptor-verified-payload!";
+            uint32_t crc = Crc32(data);
+            AppendLE<uint32_t>(body, 0x04034B50u);
+            AppendLE<uint16_t>(body, 20);
+            AppendLE<uint16_t>(body, 0x0008u); // data descriptor bit 3
+            AppendLE<uint16_t>(body, 0);       // store
+            AppendLE<uint16_t>(body, 0);
+            AppendLE<uint16_t>(body, 0);
+            AppendLE<uint32_t>(body, 0);
+            AppendLE<uint32_t>(body, 0);
+            AppendLE<uint32_t>(body, 0);
+            AppendLE<uint16_t>(body, static_cast<uint16_t>(name.size()));
+            AppendLE<uint16_t>(body, 0);
+            body += name;
+            body += data;
+            AppendLE<uint32_t>(body, 0x08074B50u);
+            AppendLE<uint32_t>(body, crc);
+            AppendLE<uint32_t>(body, static_cast<uint32_t>(data.size()));
+            AppendLE<uint32_t>(body, static_cast<uint32_t>(data.size()));
+            AppendLE<uint32_t>(body, 0x06054B50u); // marker with broken CD
+            AppendLE<uint32_t>(body, 0); AppendLE<uint32_t>(body, 0);
+            AppendLE<uint32_t>(body, 0); AppendLE<uint32_t>(body, 0);
+            AppendLE<uint16_t>(body, 0);
+            std::ofstream f(ddZip, std::ios::binary);
+            f.write(body.data(), static_cast<std::streamsize>(body.size()));
+        }
+        fs::path repairedDd = tmp / "repaired_dd.zip";
+        auto r3Rep = engine.RepairZip({ ddZip.wstring(), repairedDd.wstring() }, nullptr, cancel);
+        CHECK(r3Rep.ok && r3Rep.recoveredCount == 1, "RepairZip recovers data-descriptor entry");
+        CHECK(engine.Test(repairedDd.wstring(), {}, nullptr, cancel).passed, "Repaired data-descriptor ZIP passes Test");
+    }
+
+    // 15. Self-Extracting EXE (SFX) end-to-end build, standard ZIP dual-read, execute -o -y, and Zip-Slip block
+    {
+        fs::path sfxSrcDir = tmp / "sfx_src";
+        fs::create_directories(sfxSrcDir, ec);
+        { std::ofstream(sfxSrcDir / "empty.txt", std::ios::binary); }
+        { std::ofstream(sfxSrcDir / L"中文说明.txt", std::ios::binary) << "你好，QuickArc 自解压包！"; }
+        std::string rleText(65536, 'A');
+        for (size_t i = 0; i < rleText.size(); i += 100) rleText[i] = 'Z';
+        { std::ofstream(sfxSrcDir / "rle_repeat.txt", std::ios::binary) << rleText; }
+        std::string randBin(150 * 1024, '\0');
+        {
+            uint32_t st = 0x13579BDFu;
+            for (size_t i = 0; i < randBin.size(); ++i) {
+                st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+                randBin[i] = static_cast<char>(st & 0xFFu);
+            }
+            std::ofstream(sfxSrcDir / "random.bin", std::ios::binary).write(randBin.data(), static_cast<std::streamsize>(randBin.size()));
+        }
+
+        fs::path sfxZip = tmp / "sfx_payload.zip";
+        CreateRequest sfxZReq;
+        sfxZReq.format = "zip";
+        sfxZReq.level = "normal";
+        sfxZReq.outputPath = sfxZip.wstring();
+        sfxZReq.inputPaths = {
+            (sfxSrcDir / "empty.txt").wstring(),
+            (sfxSrcDir / L"中文说明.txt").wstring(),
+            (sfxSrcDir / "rle_repeat.txt").wstring(),
+            (sfxSrcDir / "random.bin").wstring()
+        };
+        sfxZReq.comment = L"来自 ZIP 注释的欢迎语";
+        CHECK(engine.Create(sfxZReq, nullptr, cancel).ok, "Create SFX source ZIP");
+
+        wchar_t exeBuf[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+        fs::path stubPath = fs::path(exeBuf).parent_path() / L"QuickArcSfx.exe";
+        CHECK(fs::exists(stubPath), "QuickArcSfx.exe stub copied beside test binary");
+
+        fs::path outSfx = tmp / "package_sfx.exe";
+        SfxCreateRequest sfxReq;
+        sfxReq.sourceZipPath = sfxZip.wstring();
+        sfxReq.outputExePath = outSfx.wstring();
+        sfxReq.sfxStubPath = stubPath.wstring();
+        sfxReq.title = L"测试自解压";
+        sfxReq.defaultExtractDir = L".\\unpacked";
+        sfxReq.welcomeMessage = L"测试欢迎信息";
+        auto sfxRes = engine.CreateSfx(sfxReq);
+        CHECK(sfxRes.ok && sfxRes.entryCount == 4, "CreateSfx builds SFX executable");
+
+        // Verify SFX is STILL readable as a valid standard ZIP by 7z.dll
+        auto sfxProbe = engine.Probe(outSfx.wstring());
+        CHECK(sfxProbe.ok && sfxProbe.entryCount == 4, "7z.dll reads generated SFX as standard ZIP");
+        CHECK(engine.Test(outSfx.wstring(), {}, nullptr, cancel).passed, "7z.dll passes Test on generated SFX");
+
+        // Actually execute the generated SFX EXE in silent mode!
+        fs::path sfxOutDir = tmp / "sfx_extracted";
+        std::wstring cmd = L"\"" + outSfx.wstring() + L"\" -o\"" + sfxOutDir.wstring() + L"\" -y";
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        BOOL started = CreateProcessW(outSfx.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+        CHECK(started != FALSE, "Execute generated SFX .exe in silent mode");
+        DWORD exitCode = 999;
+        if (started) {
+            WaitForSingleObject(pi.hProcess, 15000);
+            GetExitCodeProcess(pi.hProcess, &exitCode);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CHECK(exitCode == 0, "SFX silent extraction exits with code 0");
+        CHECK(fs::exists(sfxOutDir / "empty.txt") && fs::file_size(sfxOutDir / "empty.txt") == 0, "SFX extracted empty.txt");
+        CHECK(fs::exists(sfxOutDir / L"中文说明.txt"), "SFX extracted Chinese filename");
+        CHECK(fs::file_size(sfxOutDir / "rle_repeat.txt") == rleText.size(), "SFX extracted RLE text exact size");
+        {
+            std::ifstream rf(sfxOutDir / "rle_repeat.txt", std::ios::binary);
+            std::string gotRle((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+            CHECK(gotRle == rleText, "SFX extracted RLE text byte-for-byte match");
+            std::ifstream bf(sfxOutDir / "random.bin", std::ios::binary);
+            std::string gotBin((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+            CHECK(gotBin == randBin, "SFX extracted 150KB random binary byte-for-byte match");
+        }
+
+        // Verify SFX rejects malicious Zip-Slip entry inside crafted SFX
+        fs::path evilSfx = tmp / "evil_sfx.exe";
+        SfxCreateRequest evilReq = sfxReq;
+        evilReq.sourceZipPath = evilZip.wstring();
+        evilReq.outputExePath = evilSfx.wstring();
+        CHECK(engine.CreateSfx(evilReq).ok, "Build evil Zip-Slip SFX for security test");
+        auto evilRun = quickarc::sfx::ExtractSfxArchive(evilSfx.wstring(), (tmp / "evil_sfx_out").wstring(), true, nullptr, cancel);
+        CHECK(!evilRun.ok, "SfxExtractor blocks Zip-Slip entry");
+        CHECK(!fs::exists(tmp / "pwned.txt"), "Evil SFX wrote no escaped file");
     }
 
     fs::remove_all(tmp, ec);

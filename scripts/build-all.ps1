@@ -28,7 +28,8 @@ New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
 $payloads = @(
     @{ Src = (Join-Path $nativeBuild "src\ArchiveHelper\ArchiveHelper.exe"); Dst = (Join-Path $payloadDir "ArchiveHelper.exe.gz") },
     @{ Src = (Join-Path $nativeBuild "src\ArchiveHelper\7z.dll");            Dst = (Join-Path $payloadDir "7z.dll.gz") },
-    @{ Src = (Join-Path $nativeBuild "src\ShellExt\QuickArcShellExt.dll");   Dst = (Join-Path $payloadDir "QuickArcShellExt.dll.gz") }
+    @{ Src = (Join-Path $nativeBuild "src\ShellExt\QuickArcShellExt.dll");   Dst = (Join-Path $payloadDir "QuickArcShellExt.dll.gz") },
+    @{ Src = (Join-Path $nativeBuild "src\SfxStub\QuickArcSfx.exe");         Dst = (Join-Path $payloadDir "QuickArcSfx.exe.gz") }
 )
 foreach ($item in $payloads) {
     if (-not (Test-Path $item.Src)) { throw "Missing native payload: $($item.Src)" }

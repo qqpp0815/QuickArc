@@ -74,4 +74,59 @@ public sealed class CompressDialogRegressionTests
         Assert.EndsWith(".tar.zst", afterTzstOut, StringComparison.OrdinalIgnoreCase);
         Assert.True(closedAfterCancel);
     }
+
+    [Fact]
+    public void CompressDialog_TogglesSfxModeCleanly()
+    {
+        Exception? captured = null;
+        string? sfxOut = null;
+        string? revertedOut = null;
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                if (Application.Current is null)
+                {
+                    var app = new Application();
+                    app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                    {
+                        Source = new Uri("pack://application:,,,/QuickArc;component/Themes/LightTheme.xaml", UriKind.Absolute)
+                    });
+                    app.Resources.MergedDictionaries.Add(new ResourceDictionary
+                    {
+                        Source = new Uri("pack://application:,,,/QuickArc;component/Themes/ModernControls.xaml", UriKind.Absolute)
+                    });
+                }
+
+                string sample = Path.Combine(Path.GetTempPath(), $"qa_sfx_{Guid.NewGuid():N}.txt");
+                File.WriteAllText(sample, "sfx toggle test");
+                try
+                {
+                    var dlg = new CompressDialog(new[] { sample });
+                    var sfxChk = (CheckBox)dlg.FindName("CreateSfxCheck")!;
+                    sfxChk.IsChecked = true;
+                    sfxOut = dlg.CurrentOutputPath;
+                    sfxChk.IsChecked = false;
+                    revertedOut = dlg.CurrentOutputPath;
+                    dlg.Close();
+                }
+                finally
+                {
+                    if (File.Exists(sample)) File.Delete(sample);
+                }
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+
+        Assert.Null(captured);
+        Assert.EndsWith(".exe", sfxOut, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(".zip", revertedOut, StringComparison.OrdinalIgnoreCase);
+    }
 }

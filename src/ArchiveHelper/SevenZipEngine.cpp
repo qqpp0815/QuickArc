@@ -1,5 +1,6 @@
 #include "SevenZipEngine.hpp"
 #include "MotwUtil.hpp"
+#include "ZipTools.hpp"
 
 #include <shlwapi.h>
 #include <algorithm>
@@ -959,6 +960,17 @@ uint64_t GetArchiveUInt64(szabi::IInArchive* arc, PROPID pid) {
     if (SUCCEEDED(arc->GetArchiveProperty(pid, &prop))) {
         if (prop.vt == VT_UI8) res = prop.uhVal.QuadPart;
         else if (prop.vt == VT_UI4) res = prop.ulVal;
+    }
+    PropVariantClear(&prop);
+    return res;
+}
+
+std::wstring GetArchiveString(szabi::IInArchive* arc, PROPID pid) {
+    PROPVARIANT prop{};
+    PropVariantInit(&prop);
+    std::wstring res;
+    if (SUCCEEDED(arc->GetArchiveProperty(pid, &prop)) && prop.vt == VT_BSTR && prop.bstrVal) {
+        res.assign(prop.bstrVal, SysStringLen(prop.bstrVal));
     }
     PropVariantClear(&prop);
     return res;
@@ -1961,6 +1973,12 @@ ProbeResult SevenZipEngine::Probe(const std::wstring& archivePath) {
             res.suggestedFolderName = PathSanitizer::MakeSafeFolderName(
                 StripKnownArchiveExtensions(fs::path(archivePath).filename().wstring()));
             res.readOnlyReason = ReadOnlyReasonForFormat(LowerAscii(fmt->name), multiVol);
+            if (!multiVol && LowerAscii(fmt->name) == "zip") {
+                res.comment = ZipTools::ReadZipComment(archivePath);
+            }
+            if (res.comment.empty()) {
+                res.comment = GetArchiveString(arc, szabi::PropID::kComment);
+            }
             arc->Close();
             arc->Release();
             return res;
@@ -2914,7 +2932,15 @@ CreateResult SevenZipEngine::Create(const CreateRequest& req, ProgressCallback p
         return res;
     }
 
-    return CreateSingleStage(*fmt, req.outputPath, req.inputPaths, req.level, req.password, req.encryptHeaders, req.zipEncryption, req.solid, req.threadCount, req.volumeSizeBytes, progress, cancelFlag);
+    CreateResult cr = CreateSingleStage(*fmt, req.outputPath, req.inputPaths, req.level, req.password, req.encryptHeaders, req.zipEncryption, req.solid, req.threadCount, req.volumeSizeBytes, progress, cancelFlag);
+    if (cr.ok && fmtLower == "zip" && req.volumeSizeBytes == 0 && !req.comment.empty()) {
+        auto cmtRes = ZipTools::SetZipComment(cr.outputPath, req.comment);
+        if (cmtRes.ok) {
+            std::error_code ec;
+            cr.archiveBytes = fs::file_size(cr.outputPath, ec);
+        }
+    }
+    return cr;
 }
 
 namespace {
@@ -3136,6 +3162,7 @@ UpdateResult SevenZipEngine::Update(const UpdateRequest& req, ProgressCallback p
     }
 
     std::string origMotw = MotwUtil::ReadMotw(req.archivePath);
+    std::wstring origComment = (LowerAscii(probe.format) == "zip") ? ZipTools::ReadZipComment(req.archivePath) : L"";
     std::wstring tmpPath = req.archivePath + L".quickarc_new.tmp";
     std::wstring bakPath = req.archivePath + L".quickarc.bak";
     bool sawBadPwd = false;
@@ -3287,6 +3314,9 @@ UpdateResult SevenZipEngine::Update(const UpdateRequest& req, ProgressCallback p
         if (!origMotw.empty()) {
             MotwUtil::WriteRawMotw(req.archivePath, origMotw);
         }
+        if (!origComment.empty() && LowerAscii(probe.format) == "zip") {
+            ZipTools::SetZipComment(req.archivePath, origComment);
+        }
         fs::remove(bakPath, ec);
 
         res.ok = true;
@@ -3421,6 +3451,40 @@ cleanup:
         return unRarFallback_.Test(archivePath, passwords, progress, cancelFlag);
     }
     return res;
+}
+
+SetCommentResult SevenZipEngine::SetComment(const std::wstring& archivePath, const std::wstring& comment) {
+    SetCommentResult res;
+    if (!fs::exists(archivePath)) {
+        res.code = "ERR_FILE_NOT_FOUND";
+        res.errorMessage = "Archive file not found.";
+        return res;
+    }
+    if (IsMultiVolumeFilename(archivePath)) {
+        res.code = "ERR_FORMAT_READONLY";
+        res.errorMessage = "Multi-volume archives do not support editing comments.";
+        return res;
+    }
+    ProbeResult probe = Probe(archivePath);
+    if (!probe.ok) {
+        res.code = probe.code;
+        res.errorMessage = probe.errorMessage;
+        return res;
+    }
+    if (LowerAscii(probe.format) != "zip") {
+        res.code = "ERR_FORMAT_READONLY";
+        res.errorMessage = "Only single-volume ZIP archives support editing comments.";
+        return res;
+    }
+    return ZipTools::SetZipComment(archivePath, comment);
+}
+
+RepairZipResult SevenZipEngine::RepairZip(const RepairZipRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) {
+    return ZipTools::RepairZip(req.sourcePath, req.outputPath, progress, cancelFlag);
+}
+
+SfxCreateResult SevenZipEngine::CreateSfx(const SfxCreateRequest& req) {
+    return ZipTools::CreateSfxFromZip(req);
 }
 
 } // namespace quickarc

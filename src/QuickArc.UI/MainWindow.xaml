@@ -30,6 +30,18 @@
           <Button x:Name="ExtractSelBtn" Style="{StaticResource ToolbarBtn}" Click="ExtractSelected_Click" ToolTip="只解压当前选中的文件/文件夹">
             <TextBlock Text="提取选中" VerticalAlignment="Center"/>
           </Button>
+          <Button Style="{StaticResource ToolbarBtn}" Click="BatchExtract_Click" ToolTip="批量解压多个压缩包">
+            <TextBlock Text="批量解压" VerticalAlignment="Center"/>
+          </Button>
+          <Button x:Name="ImagePreviewBtn" Style="{StaticResource ToolbarBtn}" Click="ImagePreview_Click" ToolTip="直接浏览压缩包内的图片" IsEnabled="False">
+            <TextBlock Text="看图" VerticalAlignment="Center"/>
+          </Button>
+          <Button x:Name="CommentToggleBtn" Style="{StaticResource ToolbarBtn}" Click="CommentToggle_Click" ToolTip="查看或编辑压缩包注释" IsEnabled="False">
+            <StackPanel Orientation="Horizontal">
+              <Ellipse x:Name="CommentDot" Width="6" Height="6" Fill="{DynamicResource AccentBrush}" Margin="0,0,5,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+              <TextBlock Text="注释" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
           <Button x:Name="AddEntryBtn" Style="{StaticResource ToolbarBtn}" Click="AddEntry_Click" ToolTip="向当前可写压缩包添加文件">
             <TextBlock Text="+ 添加" VerticalAlignment="Center"/>
           </Button>
@@ -48,17 +60,24 @@
               <TextBlock Text="测试" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
-          <Button Style="{StaticResource ToolbarBtn}" Click="Info_Click" ToolTip="查看归档属性">
-            <TextBlock Text="属性" VerticalAlignment="Center"/>
-          </Button>
           <Button Style="{StaticResource ToolbarBtn}" Click="OpenArchive_Click">
             <StackPanel Orientation="Horizontal">
               <Path Data="{StaticResource IconOpen}" Fill="{DynamicResource TextSecondary}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0"/>
               <TextBlock Text="打开" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
-          <Button Style="{StaticResource ToolbarBtn}" Click="Vault_Click">
-            <TextBlock Text="密码本" VerticalAlignment="Center"/>
+          <Button x:Name="ToolsMenuBtn" Style="{StaticResource ToolbarBtn}" Click="ToolsMenu_Click" ToolTip="ZIP 修复 / 自解压包 / 属性 / 密码本">
+            <TextBlock Text="工具 ▾" VerticalAlignment="Center"/>
+            <Button.ContextMenu>
+              <ContextMenu x:Name="ToolsContextMenu">
+                <MenuItem Header="修复损坏的 ZIP…" Click="RepairZip_Click"/>
+                <MenuItem x:Name="ConvertToSfxMenuItem" Header="将当前包转为自解压包 (.exe)…" Click="ConvertToSfx_Click" IsEnabled="False"/>
+                <MenuItem Header="新建自解压包 (.exe)…" Click="NewSfx_Click"/>
+                <Separator/>
+                <MenuItem Header="归档属性" Click="Info_Click"/>
+                <MenuItem Header="密码本" Click="Vault_Click"/>
+              </ContextMenu>
+            </Button.ContextMenu>
           </Button>
           <Button x:Name="ShellMenuBtn" Style="{StaticResource ToolbarBtn}" Click="ShellMenu_Click">
             <StackPanel Orientation="Horizontal">
@@ -145,6 +164,8 @@
           <ColumnDefinition Width="230" MinWidth="150"/>
           <ColumnDefinition Width="1"/>
           <ColumnDefinition Width="*"/>
+          <ColumnDefinition x:Name="CommentSplitterCol" Width="0"/>
+          <ColumnDefinition x:Name="CommentPanelCol" Width="0"/>
         </Grid.ColumnDefinitions>
 
         <TreeView x:Name="FolderTree" Grid.Column="0" Background="{DynamicResource BgSurface}" BorderThickness="0" Padding="6"
@@ -157,7 +178,8 @@
                   MouseMove="EntryList_MouseMove"
                   GridViewColumnHeader.Click="EntryList_HeaderClick">
           <ListView.ContextMenu>
-            <ContextMenu>
+            <ContextMenu Opened="EntryContextMenu_Opened">
+              <MenuItem x:Name="CtxImagePreviewItem" Header="直接看图预览" Click="CtxImagePreview_Click"/>
               <MenuItem Header="打开 / 沙箱预览" Click="CtxPreview_Click"/>
               <MenuItem Header="提取选中到…" Click="ExtractSelected_Click"/>
               <Separator/>
@@ -194,6 +216,28 @@
             </GridView>
           </ListView.View>
         </ListView>
+
+        <GridSplitter x:Name="CommentSplitter" Grid.Column="3" Width="1" Visibility="Collapsed"
+                      HorizontalAlignment="Stretch" Background="{DynamicResource BorderSubtle}"/>
+        <Border x:Name="CommentPanel" Grid.Column="4" Visibility="Collapsed"
+                Background="{DynamicResource BgSurfaceAlt}" BorderBrush="{DynamicResource BorderSubtle}"
+                BorderThickness="0" Padding="12">
+          <DockPanel>
+            <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+              <TextBlock Text="压缩包注释" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+              <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="SaveCommentBtn" Style="{StaticResource PrimaryBtn}" Content="保存注释" Padding="10,4" FontSize="12" Margin="0,0,6,0" Click="SaveComment_Click"/>
+                <Button Style="{StaticResource ModernBtn}" Content="关闭" Padding="8,4" FontSize="12" Click="CommentToggle_Click"/>
+              </StackPanel>
+            </Grid>
+            <TextBlock x:Name="CommentHintText" DockPanel.Dock="Bottom" Margin="0,8,0,0" FontSize="11.5"
+                       Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap"
+                       Text="ZIP 格式支持直接编辑保存；RAR/7z 仅查看。"/>
+            <TextBox x:Name="CommentTextBox" AcceptsReturn="True" TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"
+                     Background="{DynamicResource BgSurface}" Foreground="{DynamicResource TextPrimary}"/>
+          </DockPanel>
+        </Border>
       </Grid>
 
       <!-- Empty-State Drop Zone -->
@@ -211,18 +255,25 @@
                      FontSize="13.5" Foreground="{DynamicResource TextSecondary}"
                      HorizontalAlignment="Center" TextAlignment="Center" Margin="0,8,0,24"/>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-            <Button Style="{StaticResource PrimaryBtn}" Padding="20,10" Margin="0,0,10,0" Click="OpenArchive_Click">
+            <Button Style="{StaticResource PrimaryBtn}" Padding="18,10" Margin="0,0,10,0" Click="OpenArchive_Click">
               <StackPanel Orientation="Horizontal">
                 <Path Data="{StaticResource IconOpen}" Fill="{DynamicResource TextOnAccent}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,7,0"/>
                 <TextBlock Text="打开压缩包"/>
               </StackPanel>
             </Button>
-            <Button Style="{StaticResource ModernBtn}" Padding="20,10" Click="NewArchive_Click">
+            <Button Style="{StaticResource ModernBtn}" Padding="18,10" Margin="0,0,10,0" Click="NewArchive_Click">
               <StackPanel Orientation="Horizontal">
                 <Path Data="{StaticResource IconAdd}" Fill="{DynamicResource AccentBrush}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,7,0"/>
                 <TextBlock Text="新建压缩包"/>
               </StackPanel>
             </Button>
+            <Button Style="{StaticResource ModernBtn}" Padding="18,10" Click="BatchExtract_Click">
+              <TextBlock Text="批量解压"/>
+            </Button>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,12,0,0">
+            <Button Style="{StaticResource ModernBtn}" Content="修复损坏的 ZIP" Padding="12,6" FontSize="12" Margin="0,0,8,0" Click="RepairZip_Click"/>
+            <Button Style="{StaticResource ModernBtn}" Content="制作自解压包 (.exe)" Padding="12,6" FontSize="12" Click="NewSfx_Click"/>
           </StackPanel>
           <TextBlock Text="支持 ZIP / 7Z / ZST / TAR.ZST / TAR.GZ / RAR5（只读）/ ISO（只读）"
                      FontSize="11.5" Foreground="{DynamicResource TextMuted}"

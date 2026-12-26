@@ -13,7 +13,7 @@ public partial class CompressDialog : Window
     private bool _syncingPwd;
     private bool _showPwd;
 
-    public CompressDialog(IReadOnlyList<string> inputs)
+    public CompressDialog(IReadOnlyList<string> inputs, bool startAsSfx = false)
     {
         // CRITICAL: Initialize _inputs BEFORE InitializeComponent(), because XAML IsSelected triggers SelectionChanged during init.
         _inputs = inputs?.Where(p => !string.IsNullOrWhiteSpace(p)).ToList() ?? new List<string>();
@@ -27,6 +27,10 @@ public partial class CompressDialog : Window
         EnsureValidMultiItemFormat();
         OutputBox.Text = SmartExtractPlanner.SuggestArchiveOutputPath(_inputs, SelectedFormat);
         UpdateFormatHint();
+        if (startAsSfx)
+        {
+            CreateSfxCheck.IsChecked = true;
+        }
 
         Loaded += (_, _) => WindowHelper.BringToFront(this);
     }
@@ -128,7 +132,42 @@ public partial class CompressDialog : Window
         EncryptHeadersCheck.IsEnabled = fmt == "7z";
         SolidCheck.IsEnabled = fmt == "7z";
         ZipEncCombo.IsEnabled = fmt == "zip";
+        if (CommentBox is not null) CommentBox.IsEnabled = fmt == "zip";
         if (fmt != "7z") EncryptHeadersCheck.IsChecked = false;
+    }
+
+    private void CreateSfxChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_initialized || OutputBox is null) return;
+        bool isSfx = CreateSfxCheck.IsChecked == true;
+        SfxOptionsPanel.Visibility = isSfx ? Visibility.Visible : Visibility.Collapsed;
+        SfxPwdHint.Visibility = isSfx ? Visibility.Visible : Visibility.Collapsed;
+        FormatCombo.IsEnabled = !isSfx;
+        VolumeCombo.IsEnabled = !isSfx;
+        PwdBox.IsEnabled = !isSfx;
+        PwdVisibleBox.IsEnabled = !isSfx;
+        VerifyAfterCheck.IsEnabled = !isSfx;
+
+        if (isSfx)
+        {
+            SelectFormat("zip");
+            VolumeCombo.SelectedIndex = 0;
+            CustomVolPanel.Visibility = Visibility.Collapsed;
+            string suggested = SmartExtractPlanner.SuggestArchiveOutputPath(_inputs, "exe");
+            if (!string.IsNullOrEmpty(suggested))
+            {
+                OutputBox.Text = suggested;
+                string stem = Path.GetFileNameWithoutExtension(suggested);
+                SfxTitleBox.Text = $"{stem} — 自解压安装";
+                SfxDirBox.Text = $".\\{stem}";
+            }
+        }
+        else
+        {
+            string suggested = SmartExtractPlanner.SuggestArchiveOutputPath(_inputs, SelectedFormat);
+            if (!string.IsNullOrEmpty(suggested)) OutputBox.Text = suggested;
+        }
+        UpdateFormatHint();
     }
 
     private void UpdateTargetSummary()
@@ -305,7 +344,8 @@ public partial class CompressDialog : Window
         uint threads = SelectedThreadCount;
         bool verifyAfter = VerifyAfterCheck.IsChecked == true;
         bool recycleAfter = RecycleSourceCheck.IsChecked == true;
-        bool isSplit = volumeBytes > 0;
+        bool isSfx = CreateSfxCheck.IsChecked == true;
+        bool isSplit = !isSfx && volumeBytes > 0;
         bool targetExists = isSplit ? File.Exists(outPath + ".001") : File.Exists(outPath);
         if (targetExists)
         {
@@ -329,18 +369,32 @@ public partial class CompressDialog : Window
         string rawPwd = _showPwd ? PwdVisibleBox.Text : PwdBox.Password;
         string? pwd = string.IsNullOrEmpty(rawPwd) ? null : rawPwd;
         bool encHeaders = EncryptHeadersCheck.IsChecked == true;
+        string? comment = (fmt == "zip" && !string.IsNullOrEmpty(CommentBox.Text)) ? CommentBox.Text : null;
 
-        App.Settings.LastCreateFormat = fmt;
-        App.Settings.LastCreateLevel = lvl;
-        App.Settings.LastZipEncryption = zipEnc;
-        App.Settings.LastSolid = solid;
-        App.Settings.Save();
+        if (!isSfx)
+        {
+            App.Settings.LastCreateFormat = fmt;
+            App.Settings.LastCreateLevel = lvl;
+            App.Settings.LastZipEncryption = zipEnc;
+            App.Settings.LastSolid = solid;
+            App.Settings.Save();
+        }
 
         Hide();
         var prog = new ProgressWindow();
         prog.Show();
         WindowHelper.BringToFront(prog);
-        await prog.RunCreateAsync(fmt, outPath, _inputs, lvl, pwd, encHeaders, volumeBytes, zipEnc, solid, threads, verifyAfter, recycleAfter);
+        if (isSfx)
+        {
+            await prog.RunCreateSfxAsync(
+                outPath, _inputs, lvl,
+                SfxTitleBox.Text.Trim(), SfxDirBox.Text.Trim(),
+                comment, SfxOpenFolderCheck.IsChecked == true, recycleAfter);
+        }
+        else
+        {
+            await prog.RunCreateAsync(fmt, outPath, _inputs, lvl, pwd, encHeaders, volumeBytes, zipEnc, solid, threads, verifyAfter, recycleAfter, comment);
+        }
         Close();
     }
 

@@ -15,6 +15,7 @@ endif()
 
 include(CTest)
 
+add_subdirectory(src/SfxStub)
 add_subdirectory(src/ArchiveHelper)
 add_subdirectory(src/ShellExt)
 

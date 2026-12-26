@@ -34,6 +34,7 @@ struct ProbeResult {
     std::string smartLayout = "empty"; // single_root_dir | single_root_file | multi_root | empty
     std::wstring suggestedFolderName;
     std::string readOnlyReason; // non-empty for rar / iso / multivolume
+    std::wstring comment;
 };
 
 struct ArchiveEntry {
@@ -90,6 +91,7 @@ struct CreateRequest {
     bool solid = true;
     uint32_t threadCount = 0; // 0 = auto hardware threads
     uint64_t volumeSizeBytes = 0;
+    std::wstring comment;
 };
 
 struct CreateResult {
@@ -138,6 +140,50 @@ struct TestResult {
     std::optional<int> matchedPasswordIndex;
 };
 
+struct SetCommentResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    uint32_t commentBytes = 0;
+};
+
+struct RepairZipRequest {
+    std::wstring sourcePath;
+    std::wstring outputPath;
+};
+
+struct RepairZipResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    std::wstring outputPath;
+    uint32_t recoveredCount = 0;
+    uint32_t skippedCount = 0;
+    uint64_t archiveBytes = 0;
+    std::string summary;
+    std::vector<std::wstring> recoveredFiles;
+};
+
+struct SfxCreateRequest {
+    std::wstring sourceZipPath;
+    std::wstring outputExePath;
+    std::wstring sfxStubPath;
+    std::wstring title;
+    std::wstring defaultExtractDir;
+    std::wstring welcomeMessage;
+    bool overwriteByDefault = true;
+    bool openFolderAfterExtract = true;
+};
+
+struct SfxCreateResult {
+    bool ok = false;
+    std::string code = "OK";
+    std::string errorMessage;
+    std::wstring outputPath;
+    uint64_t exeBytes = 0;
+    uint32_t entryCount = 0;
+};
+
 // Abstract archive engine interface (v1: SevenZipEngine; reserved slot: UnRAR.dll fallback).
 class IArchiveEngine {
 public:
@@ -149,6 +195,9 @@ public:
     virtual CreateResult Create(const CreateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
     virtual UpdateResult Update(const UpdateRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
     virtual TestResult Test(const std::wstring& archivePath, const std::vector<SecureStringBuffer>& passwords, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
+    virtual SetCommentResult SetComment(const std::wstring& archivePath, const std::wstring& comment) = 0;
+    virtual RepairZipResult RepairZip(const RepairZipRequest& req, ProgressCallback progress, std::atomic_bool& cancelFlag) = 0;
+    virtual SfxCreateResult CreateSfx(const SfxCreateRequest& req) = 0;
 };
 
 } // namespace quickarc

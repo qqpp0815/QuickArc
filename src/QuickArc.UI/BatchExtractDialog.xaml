@@ -1,0 +1,81 @@
+<Window x:Class="QuickArc.UI.BatchExtractDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="批量解压多个压缩包" Width="620" SizeToContent="Height"
+        WindowStartupLocation="CenterScreen" ResizeMode="NoResize"
+        Background="{DynamicResource BgCanvas}"
+        AllowDrop="True" Drop="Window_Drop" DragOver="Window_DragOver">
+  <StackPanel Margin="22">
+    <!-- Queue Header -->
+    <Grid Margin="0,0,0,6">
+      <TextBlock x:Name="CountText" Text="待解压列表（0 个压缩包，支持直接拖入）" FontWeight="SemiBold"
+                 Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button Style="{StaticResource ModernBtn}" Content="+ 添加压缩包" Padding="9,4" Margin="0,0,5,0" FontSize="12" Click="AddFiles_Click"/>
+        <Button Style="{StaticResource ModernBtn}" Content="+ 扫描文件夹" Padding="9,4" Margin="0,0,5,0" FontSize="12" Click="AddFolder_Click"/>
+        <Button Style="{StaticResource ModernBtn}" Content="移除选中" Padding="9,4" Margin="0,0,5,0" FontSize="12" Click="RemoveSelected_Click"/>
+        <Button Style="{StaticResource ModernBtn}" Content="清空" Padding="9,4" FontSize="12" Click="Clear_Click"/>
+      </StackPanel>
+    </Grid>
+
+    <ListBox x:Name="ArchiveList" Height="150" SelectionMode="Extended"
+             Background="{DynamicResource BgSurface}" BorderBrush="{DynamicResource BorderStrong}"
+             BorderThickness="1" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,14"/>
+
+    <!-- Destination -->
+    <TextBlock Text="解压目标位置" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,6"/>
+    <RadioButton x:Name="DestEachRadio" Content="解压到各压缩包所在目录" IsChecked="True"
+                 Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,6" Checked="DestModeChanged"/>
+    <RadioButton x:Name="DestUnifiedRadio" Content="统一解压到指定目录："
+                 Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,5" Checked="DestModeChanged"/>
+    <Grid Margin="20,0,0,14">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBox x:Name="DestBox" Height="32" Margin="0,0,8,0" IsEnabled="False"/>
+      <Button x:Name="BrowseDestBtn" Grid.Column="1" Style="{StaticResource ModernBtn}" Content="浏览…" Padding="14,5" IsEnabled="False" Click="BrowseDest_Click"/>
+    </Grid>
+
+    <!-- Mode & Conflict -->
+    <Grid Margin="0,0,0,12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="12"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel Grid.Column="0">
+        <TextBlock Text="解压方式" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,5"/>
+        <ComboBox x:Name="ModeCombo" Height="32">
+          <ComboBoxItem Content="智能解压（推荐 · 自动防套娃）" Tag="smart" IsSelected="True"/>
+          <ComboBoxItem Content="每个包建独立同名文件夹" Tag="to_folder"/>
+          <ComboBoxItem Content="全部直接解压到目标目录" Tag="here"/>
+        </ComboBox>
+      </StackPanel>
+      <StackPanel Grid.Column="2">
+        <TextBlock Text="同名文件冲突策略" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,5"/>
+        <ComboBox x:Name="ConflictCombo" Height="32">
+          <ComboBoxItem Content="覆盖已存在文件" Tag="overwrite"/>
+          <ComboBoxItem Content="跳过已存在文件" Tag="skip"/>
+          <ComboBoxItem Content="自动重命名保留两者" Tag="rename"/>
+        </ComboBox>
+      </StackPanel>
+    </Grid>
+
+    <!-- Shared Password -->
+    <TextBlock Text="统一密码（可选，优先用于全部压缩包）" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,5"/>
+    <PasswordBox x:Name="SharedPwdBox" Height="32" Margin="0,0,0,12"/>
+
+    <!-- Flags -->
+    <StackPanel Margin="0,0,0,16">
+      <CheckBox x:Name="ContinueOnErrorCheck" Content="遇错或跳过密码时继续解压其余压缩包" IsChecked="True" Margin="0,3"/>
+      <CheckBox x:Name="RecycleSourceCheck" Content="单个压缩包解压成功后将其移入回收站" Margin="0,3"/>
+      <CheckBox x:Name="OpenFolderDoneCheck" Content="全部完成后打开目标文件夹" Margin="0,3"/>
+    </StackPanel>
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button Style="{StaticResource ModernBtn}" Content="取消" Width="88" Margin="0,0,10,0" IsCancel="True" Click="Cancel_Click"/>
+      <Button Style="{StaticResource PrimaryBtn}" Content="开始批量解压" Width="128" IsDefault="True" Click="Start_Click"/>
+    </StackPanel>
+  </StackPanel>
+</Window>

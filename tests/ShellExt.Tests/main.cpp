@@ -29,7 +29,13 @@ int main() {
     auto arcMenu = ShellExtCore::BuildMenuItems({ L"C:\\data\\资料包.7z" });
     CHECK(arcMenu.size() == 4, "Archive menu has exactly 4 zero-clutter items");
     CHECK(arcMenu[0].action == "smart-extract", "First item is smart-extract");
-    CHECK(arcMenu[2].label.find(L"资料包") != std::wstring::npos, "Extract-to-folder uses archive name");
+    CHECK(arcMenu[2].action == "extract-to" && arcMenu[2].label == L"解压到…", "Third item prompts user with 解压到…");
+
+    auto multiArcMenu = ShellExtCore::BuildMenuItems({ L"C:\\data\\a.zip", L"C:\\data\\b.7z" });
+    CHECK(multiArcMenu.size() == 4, "Multi-archive menu has 4 batch items");
+    CHECK(multiArcMenu[0].action == "smart-extract" && multiArcMenu[0].label.find(L"2") != std::wstring::npos, "Multi-archive smart-extract shows count");
+    CHECK(multiArcMenu[1].action == "extract-to", "Multi-archive menu lets user pick destination folder");
+    CHECK(multiArcMenu[3].action == "batch-extract", "Multi-archive menu includes batch-extract wizard");
 
     auto fileMenu = ShellExtCore::BuildMenuItems({ L"C:\\data\\report.docx" });
     CHECK(fileMenu.size() == 2, "Normal file menu has 2 direct items");

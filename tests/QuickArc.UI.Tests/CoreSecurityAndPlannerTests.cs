@@ -129,12 +129,14 @@ public sealed class CoreSecurityAndPlannerTests
                 ["ArchiveHelper.exe"] = new MemoryStream(GzipBytes("helper-bin")),
                 ["7z.dll"] = new MemoryStream(GzipBytes("sevenzip-bin")),
                 ["QuickArcShellExt.dll"] = new MemoryStream(GzipBytes("shellext-bin")),
+                ["QuickArcSfx.exe"] = new MemoryStream(GzipBytes("sfx-bin")),
             };
             var p1 = RuntimeBootstrapper.ExtractFromStreams(streams1, tmp);
             Assert.True(p1.IsEmbeddedMode);
             Assert.Equal("helper-bin", File.ReadAllText(p1.ArchiveHelperExe));
             Assert.Equal("sevenzip-bin", File.ReadAllText(p1.SevenZipDll));
             Assert.Equal("shellext-bin", File.ReadAllText(p1.ShellExtDll));
+            Assert.Equal("sfx-bin", File.ReadAllText(p1.SfxStubExe));
 
             // Second call with identical payloads must reuse exact same hashed directory
             var streams2 = new Dictionary<string, Stream>
@@ -142,6 +144,7 @@ public sealed class CoreSecurityAndPlannerTests
                 ["ArchiveHelper.exe"] = new MemoryStream(GzipBytes("helper-bin")),
                 ["7z.dll"] = new MemoryStream(GzipBytes("sevenzip-bin")),
                 ["QuickArcShellExt.dll"] = new MemoryStream(GzipBytes("shellext-bin")),
+                ["QuickArcSfx.exe"] = new MemoryStream(GzipBytes("sfx-bin")),
             };
             var p2 = RuntimeBootstrapper.ExtractFromStreams(streams2, tmp);
             Assert.Equal(p1.RuntimeDir, p2.RuntimeDir);
@@ -200,5 +203,26 @@ public sealed class CoreSecurityAndPlannerTests
         {
             Directory.Delete(tmp, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("cover.png", true)]
+    [InlineData("dir/photo.JPG", true)]
+    [InlineData("anim.webp", true)]
+    [InlineData("scan.gif", true)]
+    [InlineData("notes.txt", false)]
+    [InlineData("evil.exe", false)]
+    [InlineData("fake.png.exe", false)]
+    public void ArchiveMediaHelper_IdentifiesSafeImages(string path, bool expected)
+    {
+        Assert.Equal(expected, ArchiveMediaHelper.IsImageEntry(path));
+    }
+
+    [Fact]
+    public void NaturalStringComparer_SortsNumericSequencesNaturally()
+    {
+        var list = new List<string> { "page10.png", "page2.png", "page1.png", "第10页.jpg", "第2页.jpg" };
+        list.Sort(NaturalStringComparer.Instance);
+        Assert.Equal(new[] { "page1.png", "page2.png", "page10.png", "第2页.jpg", "第10页.jpg" }, list);
     }
 }

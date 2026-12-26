@@ -231,7 +231,8 @@ public:
         *ppEnum = new EnumExplorerCommand({
             { "smart-extract", L"智能解压" },
             { "extract-here", L"解压到当前文件夹" },
-            { "extract-to-folder", L"解压到同名文件夹\\" },
+            { "extract-to", L"解压到…" },
+            { "batch-extract", L"批量解压向导…" },
             { "open", L"用 QuickArc 打开" },
             { "add-to-archive", L"添加到压缩文件…" },
         });

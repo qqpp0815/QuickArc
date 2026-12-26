@@ -108,10 +108,18 @@ std::vector<ContextMenuItem> ShellExtCore::BuildMenuItems(const std::vector<std:
 
     std::wstring base = GetSuggestedBaseName(selectedPaths);
     if (allArchives) {
+        if (selectedPaths.size() > 1) {
+            return {
+                { "smart-extract", L"智能批量解压 (" + std::to_wstring(selectedPaths.size()) + L" 个)" },
+                { "extract-to", L"批量解压到…" },
+                { "extract-here", L"批量解压到当前文件夹" },
+                { "batch-extract", L"批量解压向导…" },
+            };
+        }
         return {
             { "smart-extract", L"智能解压" },
             { "extract-here", L"解压到当前文件夹" },
-            { "extract-to-folder", L"解压到 " + base + L"\\" },
+            { "extract-to", L"解压到…" },
             { "open", L"用 QuickArc 打开" },
         };
     }

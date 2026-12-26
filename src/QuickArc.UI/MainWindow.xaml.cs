@@ -22,13 +22,7 @@ public partial class MainWindow : Window
     private bool _sortAscending = true;
     private readonly List<FileSystemWatcher> _previewWatchers = new();
 
-    private static readonly HashSet<string> ArchiveExts = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2",
-        ".xz", ".txz", ".zst", ".tzst", ".iso", ".cab", ".wim",
-        ".lzma", ".arj", ".lzh", ".rpm", ".deb", ".dmg", ".vhd", ".vhdx",
-        ".001", ".r00", ".z01"
-    };
+    private bool _commentPanelOpen;
 
     private bool CanModifyCurrentArchive =>
         !string.IsNullOrEmpty(_archivePath) &&
@@ -36,6 +30,15 @@ public partial class MainWindow : Window
         !_probe.IsReadOnly &&
         !_probe.IsMultiVolume &&
         _probe.Format.ToLowerInvariant() is "zip" or "7z" or "tar" or "wim";
+
+    private bool IsEditableZipArchive =>
+        !string.IsNullOrEmpty(_archivePath) &&
+        _probe is not null &&
+        !_probe.IsMultiVolume &&
+        string.Equals(_probe.Format, "zip", StringComparison.OrdinalIgnoreCase);
+
+    private bool HasAnyImageEntry =>
+        _allEntries.Any(e => !e.IsDir && ArchiveMediaHelper.IsImageEntry(e.Path));
 
     private sealed class EntryRow
     {
@@ -94,9 +97,27 @@ public partial class MainWindow : Window
     {
         bool hasArc = !string.IsNullOrEmpty(_archivePath);
         bool canMod = CanModifyCurrentArchive;
+        bool editableZip = IsEditableZipArchive;
         ExtractSelBtn.IsEnabled = hasArc;
         AddEntryBtn.IsEnabled = canMod;
         DeleteEntryBtn.IsEnabled = canMod;
+        ImagePreviewBtn.IsEnabled = hasArc && HasAnyImageEntry;
+        CommentToggleBtn.IsEnabled = hasArc;
+        ConvertToSfxMenuItem.IsEnabled = editableZip;
+        SaveCommentBtn.IsEnabled = editableZip;
+        CommentTextBox.IsReadOnly = !editableZip;
+        CommentHintText.Text = editableZip
+            ? "ZIP 格式支持直接编辑保存（原子替换 + 保留 MOTW）。"
+            : "当前格式仅支持查看注释，不可编辑。";
+    }
+
+    private void SetCommentPanelOpen(bool open)
+    {
+        _commentPanelOpen = open;
+        CommentPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        CommentSplitter.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        CommentSplitterCol.Width = open ? new GridLength(1) : new GridLength(0);
+        CommentPanelCol.Width = open ? new GridLength(250) : new GridLength(0);
     }
 
     private void UpdateShellMenuDot()
@@ -168,6 +189,10 @@ public partial class MainWindow : Window
         _allEntries = listRes.Data.Entries;
         EmptyStatePanel.Visibility = Visibility.Collapsed;
         BrowserGrid.Visibility = Visibility.Visible;
+        CommentTextBox.Text = _probe.Comment ?? "";
+        bool hasComment = !string.IsNullOrEmpty(_probe.Comment);
+        CommentDot.Visibility = hasComment ? Visibility.Visible : Visibility.Collapsed;
+        SetCommentPanelOpen(hasComment);
         UpdateArchiveActionStates();
         BuildFolderTree();
         RefreshEntryView();
@@ -354,7 +379,22 @@ public partial class MainWindow : Window
             RefreshEntryView();
             return;
         }
+        if (row.EntryIndex.HasValue && ArchiveMediaHelper.IsImageEntry(row.FullPath))
+        {
+            OpenImagePreview(row.EntryIndex.Value);
+            return;
+        }
         await SafeSandboxPreviewAsync(row);
+    }
+
+    private void OpenImagePreview(uint entryIndex)
+    {
+        if (string.IsNullOrEmpty(_archivePath)) return;
+        var win = new ImagePreviewWindow(_client, _archivePath, _allEntries, _currentFolder, entryIndex, BuildPasswordList)
+        {
+            Owner = this
+        };
+        win.Show();
     }
 
     private async Task SafeSandboxPreviewAsync(EntryRow row)
@@ -656,6 +696,107 @@ public partial class MainWindow : Window
             MessageBoxImage.Information);
     }
 
+    private void EntryContextMenu_Opened(object sender, RoutedEventArgs e)
+    {
+        CtxImagePreviewItem.Visibility =
+            EntryList.SelectedItem is EntryRow row && !row.IsDir && row.EntryIndex.HasValue && ArchiveMediaHelper.IsImageEntry(row.FullPath)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+    }
+
+    private void CtxImagePreview_Click(object sender, RoutedEventArgs e)
+    {
+        if (EntryList.SelectedItem is EntryRow row && !row.IsDir && row.EntryIndex.HasValue)
+            OpenImagePreview(row.EntryIndex.Value);
+    }
+
+    private void ImagePreview_Click(object sender, RoutedEventArgs e)
+    {
+        var firstImg = _allEntries
+            .Where(it => !it.IsDir && ArchiveMediaHelper.IsImageEntry(it.Path))
+            .OrderBy(it => it.Path.Replace('/', '\\'), NaturalStringComparer.Instance)
+            .FirstOrDefault();
+        if (firstImg is null)
+        {
+            MessageBox.Show("当前压缩包中未发现可预览的图片。", "图片预览", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        OpenImagePreview(firstImg.EntryIndex);
+    }
+
+    private void BatchExtract_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new BatchExtractDialog { Owner = this };
+        dlg.Show();
+        WindowHelper.BringToFront(dlg);
+    }
+
+    private void CommentToggle_Click(object sender, RoutedEventArgs e)
+    {
+        SetCommentPanelOpen(!_commentPanelOpen);
+    }
+
+    private async void SaveComment_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsEditableZipArchive || string.IsNullOrEmpty(_archivePath)) return;
+        SaveCommentBtn.IsEnabled = false;
+        try
+        {
+            string newComment = CommentTextBox.Text ?? "";
+            var res = await _client.SetCommentAsync(_archivePath, newComment);
+            if (!res.Ok)
+            {
+                MessageBox.Show($"{res.Code}\n{res.ErrorMessage}", "保存注释失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (_probe is not null) _probe.Comment = newComment;
+            CommentDot.Visibility = string.IsNullOrEmpty(newComment) ? Visibility.Collapsed : Visibility.Visible;
+            StatusText.Text = string.IsNullOrEmpty(newComment) ? "已清空压缩包注释" : $"已保存压缩包注释（{res.Data?.CommentBytes ?? 0} 字节）";
+        }
+        finally
+        {
+            SaveCommentBtn.IsEnabled = IsEditableZipArchive;
+        }
+    }
+
+    private void ToolsMenu_Click(object sender, RoutedEventArgs e)
+    {
+        if (ToolsMenuBtn.ContextMenu is not null)
+        {
+            ToolsMenuBtn.ContextMenu.PlacementTarget = ToolsMenuBtn;
+            ToolsMenuBtn.ContextMenu.IsOpen = true;
+        }
+    }
+
+    private async void RepairZip_Click(object sender, RoutedEventArgs e)
+    {
+        string? initial = (!string.IsNullOrEmpty(_archivePath) && _archivePath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            ? _archivePath
+            : null;
+        var dlg = new RepairZipDialog(initial) { Owner = this };
+        if (dlg.ShowDialog() == true && !string.IsNullOrEmpty(dlg.RepairedArchiveToOpen))
+        {
+            await OpenArchiveAsync(dlg.RepairedArchiveToOpen);
+        }
+    }
+
+    private void ConvertToSfx_Click(object sender, RoutedEventArgs e)
+    {
+        if (!IsEditableZipArchive || string.IsNullOrEmpty(_archivePath))
+        {
+            MessageBox.Show("请先打开一个非分卷的标准 ZIP 压缩包。", "制作自解压包", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        new SfxConfigDialog(_archivePath, _probe?.Comment) { Owner = this }.ShowDialog();
+    }
+
+    private void NewSfx_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog { Multiselect = true, Title = "选择要打包为自解压程序 (.exe) 的文件" };
+        if (dlg.ShowDialog() != true) return;
+        new CompressDialog(dlg.FileNames, startAsSfx: true) { Owner = this }.ShowDialog();
+    }
+
     private async void CtxPreview_Click(object sender, RoutedEventArgs e)
     {
         if (EntryList.SelectedItem is EntryRow row && !row.IsDir)
@@ -771,6 +912,12 @@ public partial class MainWindow : Window
         {
             await OpenArchiveAsync(files[0]);
         }
+        else if (files.Length > 1 && files.All(f => File.Exists(f) && IsArchiveExtension(f)))
+        {
+            var dlg = new BatchExtractDialog(files) { Owner = this };
+            dlg.Show();
+            WindowHelper.BringToFront(dlg);
+        }
         else
         {
             var dlg = new CompressDialog(files) { Owner = this };
@@ -779,13 +926,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private static bool IsArchiveExtension(string path)
-    {
-        string lower = path.ToLowerInvariant();
-        if (lower.EndsWith(".tar.gz") || lower.EndsWith(".tar.bz2") || lower.EndsWith(".tar.xz") || lower.EndsWith(".tar.zst"))
-            return true;
-        return ArchiveExts.Contains(Path.GetExtension(lower));
-    }
+    private static bool IsArchiveExtension(string path) => ArchiveMediaHelper.IsArchiveFile(path);
 
     private void Window_KeyDown(object sender, KeyEventArgs e)
     {

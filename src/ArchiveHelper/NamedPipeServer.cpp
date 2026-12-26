@@ -316,6 +316,9 @@ void NamedPipeServer::HandleRequest(const std::string& rawJson) {
     else if (method == "create") resp = HandleCreate(reqId, paramsStr);
     else if (method == "update") resp = HandleUpdate(reqId, paramsStr);
     else if (method == "test") resp = HandleTest(reqId, paramsStr);
+    else if (method == "set_comment") resp = HandleSetComment(reqId, paramsStr);
+    else if (method == "repair_zip") resp = HandleRepairZip(reqId, paramsStr);
+    else if (method == "create_sfx") resp = HandleCreateSfx(reqId, paramsStr);
     else if (method == "cancel") resp = HandleCancel(reqId, paramsStr);
     else resp = MakeError(reqId, "ERR_METHOD_UNKNOWN", "Unknown method: " + method);
 
@@ -337,7 +340,8 @@ std::string NamedPipeServer::HandleProbe(const std::string& reqId, const std::st
         {"totalUncompressedBytes", r.totalUncompressedBytes},
         {"smartLayout", r.smartLayout},
         {"suggestedFolderName", WideToUtf8(r.suggestedFolderName)},
-        {"readOnlyReason", r.readOnlyReason}
+        {"readOnlyReason", r.readOnlyReason},
+        {"comment", WideToUtf8(r.comment)}
     };
     return MakeOk(reqId, data);
 }
@@ -446,6 +450,7 @@ std::string NamedPipeServer::HandleCreate(const std::string& reqId, const std::s
     req.solid = params.value("solid", true);
     req.threadCount = params.value("threadCount", 0u);
     req.volumeSizeBytes = params.value("volumeSizeBytes", 0ull);
+    req.comment = Utf8ToWide(params.value("comment", ""));
     if (params.contains("inputPaths") && params["inputPaths"].is_array()) {
         for (const auto& item : params["inputPaths"]) {
             if (item.is_string()) req.inputPaths.push_back(Utf8ToWide(item.get<std::string>()));
@@ -589,6 +594,80 @@ std::string NamedPipeServer::HandleTest(const std::string& reqId, const std::str
         data["matchedPasswordIndex"] = *r.matchedPasswordIndex;
     }
     return MakeOk(reqId, data);
+}
+
+std::string NamedPipeServer::HandleSetComment(const std::string& reqId, const std::string& paramsJson) {
+    auto params = json::parse(paramsJson);
+    std::wstring path = Utf8ToWide(params.value("archivePath", ""));
+    std::wstring comment = Utf8ToWide(params.value("comment", ""));
+    auto r = engine_.SetComment(path, comment);
+    if (!r.ok) return MakeError(reqId, r.code, r.errorMessage);
+    return MakeOk(reqId, { { "commentBytes", r.commentBytes } });
+}
+
+std::string NamedPipeServer::HandleRepairZip(const std::string& reqId, const std::string& paramsJson) {
+    auto params = json::parse(paramsJson);
+    RepairZipRequest req;
+    req.sourcePath = Utf8ToWide(params.value("sourcePath", ""));
+    req.outputPath = Utf8ToWide(params.value("outputPath", ""));
+
+    auto cancelFlag = std::make_shared<std::atomic_bool>(false);
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        activeCancels_[reqId] = cancelFlag;
+    }
+    auto cb = [this, &reqId](const ProgressInfo& info) {
+        json evt = {
+            {"requestId", reqId},
+            {"event", "progress"},
+            {"data", {
+                {"completedBytes", info.completedBytes},
+                {"totalBytes", info.totalBytes},
+                {"percent", info.percent},
+                {"currentFile", WideToUtf8(info.currentFile)}
+            }}
+        };
+        SendJsonFrame(evt.dump());
+    };
+    auto r = engine_.RepairZip(req, cb, *cancelFlag);
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex_);
+        activeCancels_.erase(reqId);
+    }
+    if (!r.ok) return MakeError(reqId, r.code, r.errorMessage);
+    json files = json::array();
+    for (const auto& f : r.recoveredFiles) {
+        files.push_back(WideToUtf8(f));
+    }
+    return MakeOk(reqId, {
+        {"outputPath", WideToUtf8(r.outputPath)},
+        {"recoveredCount", r.recoveredCount},
+        {"skippedCount", r.skippedCount},
+        {"archiveBytes", r.archiveBytes},
+        {"summary", r.summary},
+        {"recoveredFiles", files}
+    });
+}
+
+std::string NamedPipeServer::HandleCreateSfx(const std::string& reqId, const std::string& paramsJson) {
+    auto params = json::parse(paramsJson);
+    SfxCreateRequest req;
+    req.sourceZipPath = Utf8ToWide(params.value("sourceZipPath", ""));
+    req.outputExePath = Utf8ToWide(params.value("outputExePath", ""));
+    req.sfxStubPath = Utf8ToWide(params.value("sfxStubPath", ""));
+    req.title = Utf8ToWide(params.value("title", ""));
+    req.defaultExtractDir = Utf8ToWide(params.value("defaultExtractDir", "."));
+    req.welcomeMessage = Utf8ToWide(params.value("welcomeMessage", ""));
+    req.overwriteByDefault = params.value("overwriteByDefault", true);
+    req.openFolderAfterExtract = params.value("openFolderAfterExtract", true);
+
+    auto r = engine_.CreateSfx(req);
+    if (!r.ok) return MakeError(reqId, r.code, r.errorMessage);
+    return MakeOk(reqId, {
+        {"outputPath", WideToUtf8(r.outputPath)},
+        {"exeBytes", r.exeBytes},
+        {"entryCount", r.entryCount}
+    });
 }
 
 std::string NamedPipeServer::HandleCancel(const std::string& reqId, const std::string& paramsJson) {

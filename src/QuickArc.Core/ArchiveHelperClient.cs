@@ -103,7 +103,8 @@ public sealed class ArchiveHelperClient : IAsyncDisposable
         ulong volumeSizeBytes = 0,
         string zipEncryption = "zipcrypto",
         bool solid = true,
-        uint threadCount = 0)
+        uint threadCount = 0,
+        string? comment = null)
         => SendAsync<CreateData>("create", new
         {
             format,
@@ -115,7 +116,8 @@ public sealed class ArchiveHelperClient : IAsyncDisposable
             volumeSizeBytes,
             zipEncryption,
             solid,
-            threadCount
+            threadCount,
+            comment = comment ?? ""
         }, progress, ct);
 
     public Task<IpcResult<UpdateData>> UpdateAsync(
@@ -147,6 +149,49 @@ public sealed class ArchiveHelperClient : IAsyncDisposable
             archivePath,
             passwordCandidates = passwordCandidates?.ToList() ?? new List<string>()
         }, progress, ct);
+
+    public Task<IpcResult<SetCommentData>> SetCommentAsync(
+        string archivePath,
+        string comment,
+        CancellationToken ct = default)
+        => SendAsync<SetCommentData>("set_comment", new
+        {
+            archivePath,
+            comment
+        }, null, ct);
+
+    public Task<IpcResult<RepairZipData>> RepairZipAsync(
+        string archivePath,
+        string outputPath,
+        IProgress<ArchiveProgressEvent>? progress = null,
+        CancellationToken ct = default)
+        => SendAsync<RepairZipData>("repair_zip", new
+        {
+            sourcePath = archivePath,
+            outputPath
+        }, progress, ct);
+
+    public Task<IpcResult<CreateSfxData>> CreateSfxAsync(
+        string sourceZipPath,
+        string outputExePath,
+        string? sfxStubPath = null,
+        string? title = null,
+        string? defaultExtractDir = null,
+        string? welcomeMessage = null,
+        bool overwriteByDefault = true,
+        bool openFolderAfterExtract = true,
+        CancellationToken ct = default)
+        => SendAsync<CreateSfxData>("create_sfx", new
+        {
+            sourceZipPath,
+            outputExePath,
+            sfxStubPath = sfxStubPath ?? "",
+            title = title ?? "",
+            defaultExtractDir = defaultExtractDir ?? ".",
+            welcomeMessage = welcomeMessage ?? "",
+            overwriteByDefault,
+            openFolderAfterExtract
+        }, null, ct);
 
     private async Task<IpcResult<T>> SendAsync<T>(
         string method,

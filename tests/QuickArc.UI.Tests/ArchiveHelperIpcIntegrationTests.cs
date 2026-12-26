@@ -104,6 +104,46 @@ public sealed class ArchiveHelperIpcIntegrationTests
             Assert.True(upd.Ok, upd.ErrorMessage);
             var updList = await client.ListAsync(editZip);
             Assert.Equal(2, updList.Data!.Entries.Count);
+
+            // 8. ZIP comment create -> probe -> set_comment over IPC
+            string cmtZip = Path.Combine(tmp, "cmt.zip");
+            var cz = await client.CreateAsync("zip", cmtZip, new[] { srcFile }, comment: "IPC初始注释");
+            Assert.True(cz.Ok, cz.ErrorMessage);
+            var cp = await client.ProbeAsync(cmtZip);
+            Assert.Equal("IPC初始注释", cp.Data!.Comment);
+            var sc = await client.SetCommentAsync(cmtZip, "IPC修改注释✓");
+            Assert.True(sc.Ok, sc.ErrorMessage);
+            var cp2 = await client.ProbeAsync(cmtZip);
+            Assert.Equal("IPC修改注释✓", cp2.Data!.Comment);
+
+            // 9. ZIP repair over IPC on a truncated archive
+            string truncZip = Path.Combine(tmp, "trunc.zip");
+            byte[] fullZipBytes = File.ReadAllBytes(editZip);
+            File.WriteAllBytes(truncZip, fullZipBytes[..^22]); // strip EOCD
+            string repZip = Path.Combine(tmp, "repaired.zip");
+            var repRes = await client.RepairZipAsync(truncZip, repZip);
+            Assert.True(repRes.Ok, repRes.ErrorMessage);
+            Assert.Equal(2u, repRes.Data!.RecoveredCount);
+            Assert.True((await client.TestAsync(repZip)).Data!.Passed);
+
+            // 10. Create SFX .exe over IPC and execute silently
+            string sfxExe = Path.Combine(tmp, "ipc_sfx.exe");
+            var sfxRes = await client.CreateSfxAsync(cmtZip, sfxExe, title: "IPC SFX");
+            Assert.True(sfxRes.Ok, sfxRes.ErrorMessage);
+            string sfxOut = Path.Combine(tmp, "ipc_sfx_out");
+            var runPsi = new ProcessStartInfo
+            {
+                FileName = sfxExe,
+                Arguments = $"-o\"{sfxOut}\" -y",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (var sp = Process.Start(runPsi)!)
+            {
+                Assert.True(sp.WaitForExit(15000));
+                Assert.Equal(0, sp.ExitCode);
+            }
+            Assert.Equal("QuickArc IPC roundtrip payload!", File.ReadAllText(Path.Combine(sfxOut, "hello.txt")));
         }
         finally
         {

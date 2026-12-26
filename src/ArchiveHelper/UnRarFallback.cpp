@@ -211,14 +211,20 @@ ProbeResult UnRarFallback::Probe(const std::wstring& archivePath) {
     auto readFn = reinterpret_cast<FnRarReadHeaderEx>(fnReadHeaderEx_);
     auto procFn = reinterpret_cast<FnRarProcessFileW>(fnProcessFileW_);
 
+    wchar_t cmtBuf[4096]{};
     RarOpenArchiveDataEx data{};
     data.ArcNameW = const_cast<wchar_t*>(archivePath.c_str());
     data.OpenMode = kRarOmList;
+    data.CmtBufW = cmtBuf;
+    data.CmtBufSize = static_cast<unsigned int>(std::size(cmtBuf));
     HANDLE hArc = openFn(&data);
     if (!hArc || data.OpenResult != kErarSuccess) {
         res.code = (data.OpenResult == kErarBadPassword) ? "ERR_BAD_PASSWORD" : "ERR_FORMAT_UNSUPPORTED";
         res.errorMessage = "UnRAR64.dll failed to open archive.";
         return res;
+    }
+    if (data.CmtState == 1 && cmtBuf[0] != L'\0') {
+        res.comment = cmtBuf;
     }
 
     bool multiVol = (data.Flags & kRarArcFlagVolume) != 0;

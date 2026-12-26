@@ -27,6 +27,7 @@ public sealed class ProbeData
     [JsonPropertyName("smartLayout")] public string SmartLayout { get; set; } = "empty";
     [JsonPropertyName("suggestedFolderName")] public string SuggestedFolderName { get; set; } = "";
     [JsonPropertyName("readOnlyReason")] public string ReadOnlyReason { get; set; } = "";
+    [JsonPropertyName("comment")] public string Comment { get; set; } = "";
 
     public bool IsReadOnly => !string.IsNullOrEmpty(ReadOnlyReason);
 }
@@ -93,6 +94,28 @@ public sealed class TestData
     [JsonPropertyName("testedCount")] public uint TestedCount { get; set; }
     [JsonPropertyName("passed")] public bool Passed { get; set; }
     [JsonPropertyName("matchedPasswordIndex")] public int? MatchedPasswordIndex { get; set; }
+}
+
+public sealed class SetCommentData
+{
+    [JsonPropertyName("commentBytes")] public uint CommentBytes { get; set; }
+}
+
+public sealed class RepairZipData
+{
+    [JsonPropertyName("outputPath")] public string OutputPath { get; set; } = "";
+    [JsonPropertyName("recoveredCount")] public uint RecoveredCount { get; set; }
+    [JsonPropertyName("skippedCount")] public uint SkippedCount { get; set; }
+    [JsonPropertyName("archiveBytes")] public ulong ArchiveBytes { get; set; }
+    [JsonPropertyName("summary")] public string Summary { get; set; } = "";
+    [JsonPropertyName("recoveredFiles")] public List<string> RecoveredFiles { get; set; } = new();
+}
+
+public sealed class CreateSfxData
+{
+    [JsonPropertyName("outputPath")] public string OutputPath { get; set; } = "";
+    [JsonPropertyName("exeBytes")] public ulong ExeBytes { get; set; }
+    [JsonPropertyName("entryCount")] public uint EntryCount { get; set; }
 }
 
 public sealed class IpcResult<T>
